@@ -592,6 +592,7 @@ dependencies = [
 name = "enclave-server"
 version = "0.1.0"
 dependencies = [
+ "askama",
  "enclave",
  "http-body-util",
  "hyper",

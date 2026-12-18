@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>본인만 보는 확인 안내 · auth.agent.openedu4u.com</title>
+<link rel="stylesheet" href="/static/auth.css">
+<script src="/static/auth.js" defer></script>
+</head>
+<body data-page="notice" data-session="{{ session_id }}" data-side="{{ side }}">
+<div class="app">
+<main>
+<header class="top">
+<span class="brand">auth.agent.<span class="brand-accent">openedu4u.com</span></span>
+<span class="top-title">본인만 보는 안내</span>
+</header>
+<div class="stepper" role="progressbar" aria-label="진행 단계" aria-valuemin="1" aria-valuemax="3" aria-valuenow="3">
+<div class="stepper-bars" aria-hidden="true"><span class="stepper-bar is-done"></span><span class="stepper-bar is-done"></span><span class="stepper-bar is-active"></span></div>
+<span class="stepper-meta">3 / 3</span>
+</div>
+<div class="content">
+<div class="stack-8">
+<span class="chip chip-amber">나만 보는 비공개 안내</span>
+<h1 class="h1">상대방에게 공유하기 전에 먼저 알려 드려요</h1>
+<p class="lead">아래 항목에서 확인이 필요한 내용이 발견되었어요. 상대방에게는 항목 이름이 공개되지 않고 중립적인 대기 상태로만 안내돼요.</p>
+</div>
+
+<section class="card" data-notice-card>
+<p class="eyebrow">확인이 필요한 항목</p>
+<ul class="check-list" data-notice-items>
+{% for item in failed_checks %}<li class="notice-item">{{ item }}</li>{% endfor %}
+</ul>
+<p class="help">원본 문서나 세부 내용은 저장되지 않으며, 지금 공개할지 보류할지 직접 결정할 수 있어요.</p>
+</section>
+
+<div class="alert" role="alert" data-notice-error hidden>
+<p class="alert-title" data-notice-error-text></p>
+</div>
+
+<div class="actions">
+<button type="button" class="btn" data-action="choose-disclosure" data-choice="hold">보류 상태로 돌아가서 먼저 확인하기</button>
+<button type="button" class="btn btn-secondary" data-action="choose-disclosure" data-choice="disclose">현재 상태 그대로 공개하고 진행하기</button>
+</div>
+</div>
+</main>
+</div>
+</body>
+</html>

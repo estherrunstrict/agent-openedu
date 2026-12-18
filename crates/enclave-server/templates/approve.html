@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>간편인증 승인 대기 · auth.agent.openedu4u.com</title>
+<link rel="stylesheet" href="/static/auth.css">
+<script src="/static/auth.js" defer></script>
+</head>
+<body data-page="approve" data-session="{{ session_id }}" data-side="{{ side }}" data-ready="{{ ready }}">
+<div class="app">
+<main>
+<header class="top">
+<span class="brand">auth.agent.<span class="brand-accent">openedu4u.com</span></span>
+<span class="top-title">승인 대기</span>
+</header>
+<div class="stepper" role="progressbar" aria-label="진행 단계" aria-valuemin="1" aria-valuemax="3" aria-valuenow="2">
+<div class="stepper-bars" aria-hidden="true"><span class="stepper-bar is-done"></span><span class="stepper-bar is-active"></span><span class="stepper-bar"></span></div>
+<span class="stepper-meta">2 / 3</span>
+</div>
+<div class="content">
+<div class="stack-8">
+<span class="chip chip-indigo">간편인증 진행 중</span>
+<h1 class="h1">휴대폰에서 인증을 승인해 주세요</h1>
+<p class="lead">승인이 완료되면 자동으로 검증을 마치고 매칭 방으로 돌아가요.</p>
+</div>
+
+<section class="card">
+<div class="row">
+<span class="status-dot" aria-hidden="true"></span>
+<span class="field-label" data-approve-status>승인을 기다리고 있어요...</span>
+</div>
+<p class="sub">원본 조회 자료는 Enclave 메모리에서만 검증된 뒤 즉시 0으로 덮어써서 삭제돼요.</p>
+</section>
+
+{% if let Some(path) = fake_approve_path %}
+<section class="card card-subtle">
+<span class="chip chip-green">로컬 테스트 승인</span>
+<p class="sub">fake provider 모드에서는 아래 테스트 승인 페이지에서 휴대폰 승인 또는 취소를 시뮬레이션할 수 있어요.</p>
+<a class="btn btn-secondary" href="{{ path }}" data-fake-approve>테스트 승인 페이지 열기</a>
+</section>
+{% endif %}
+
+<div class="alert" role="alert" data-approve-error hidden>
+<p class="alert-title" data-approve-error-text></p>
+</div>
+</div>
+</main>
+</div>
+</body>
+</html>

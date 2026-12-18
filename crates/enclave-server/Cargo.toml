@@ -9,6 +9,7 @@ name = "tutor-enclave"
 path = "src/main.rs"
 
 [dependencies]
+askama = "0.16.1"
 enclave = { path = "../enclave", version = "0.1.0" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
