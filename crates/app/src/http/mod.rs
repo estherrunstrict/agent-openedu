@@ -2,6 +2,7 @@ pub mod a2a;
 pub mod health;
 pub mod mcp;
 pub mod oauth;
+pub mod pay;
 
 use std::sync::Arc;
 
@@ -50,4 +51,8 @@ pub fn router_with_config(
         .route("/a2a", post(a2a::rpc_handler))
         .route("/mcp", post(mcp::mcp_handler))
         .with_state(state)
+}
+
+pub fn router_with_payments(pool: PgPool, pay_state: pay::PayState) -> Router {
+    router(pool).merge(pay::routes(pay_state))
 }

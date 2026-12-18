@@ -2,13 +2,20 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use app::cli;
 use app::config::Config;
+use app::http::pay::PayState;
+use app::payments;
+use app::payments::gateway::PaymentGateway;
+use app::payments::refund::{RefundPolicy, sweep_due};
+use app::rooms::{EngineCompute, RoomStore};
 use clap::{Parser, Subcommand};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use time::OffsetDateTime;
 
 #[derive(Parser)]
 #[command(name = "tutor-agent", version)]
@@ -39,6 +46,8 @@ enum Command {
     },
     /// Manage blind match rooms in Postgres.
     Room(cli::room::RoomArgs),
+    /// Inspect trial-deposit payments, run refund sweeps, and retry failed refunds.
+    Refunds(cli::refunds::RefundsArgs),
     /// Run performance benchmarks.
     Bench {
         #[command(subcommand)]
@@ -53,19 +62,15 @@ async fn main() -> ExitCode {
         Command::Engine(args) => cli::engine::run(&args),
         Command::Enclave(args) => report_result(cli::enclave::run(args).await),
         Command::Bench {
-            target: cli::bench::BenchTarget::Room { rooms },
+            target: cli::bench::BenchTarget::Engine { .. },
         } => {
-            let config = match Config::from_env() {
-                Ok(config) => config,
-                Err(err) => {
-                    eprintln!("tutor-agent: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            report_result(cli::room::bench(&config, rooms).await)
+            if let Command::Bench { target } = cli.command {
+                cli::bench::run(&target)
+            } else {
+                unreachable!()
+            }
         }
-        Command::Bench { target } => cli::bench::run(&target),
-        Command::Directory { command } => {
+        other => {
             let config = match Config::from_env() {
                 Ok(config) => config,
                 Err(err) => {
@@ -73,37 +78,25 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            report_result(run_directory(&config, command).await)
-        }
-        Command::Room(args) => {
-            let config = match Config::from_env() {
-                Ok(config) => config,
-                Err(err) => {
-                    eprintln!("tutor-agent: {err}");
-                    return ExitCode::FAILURE;
-                }
+            let result = match other {
+                Command::Serve { host, port } => serve(&config, host, port).await,
+                Command::Migrate => migrate(&config).await,
+                Command::Directory { command } => run_directory(&config, command).await,
+                Command::Room(args) => cli::room::run(&config, args).await,
+                Command::Refunds(args) => cli::refunds::run(&config, args).await,
+                Command::Bench {
+                    target: cli::bench::BenchTarget::Room { rooms },
+                } => cli::room::bench(&config, rooms).await,
+                Command::Bench {
+                    target: cli::bench::BenchTarget::Pay { webhooks },
+                } => cli::refunds::bench_pay(&config, webhooks).await,
+                Command::Engine(_)
+                | Command::Enclave(_)
+                | Command::Bench {
+                    target: cli::bench::BenchTarget::Engine { .. },
+                } => unreachable!(),
             };
-            report_result(cli::room::run(&config, args).await)
-        }
-        Command::Serve { host, port } => {
-            let config = match Config::from_env() {
-                Ok(config) => config,
-                Err(err) => {
-                    eprintln!("tutor-agent: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            report_result(serve(&config, host, port).await)
-        }
-        Command::Migrate => {
-            let config = match Config::from_env() {
-                Ok(config) => config,
-                Err(err) => {
-                    eprintln!("tutor-agent: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            report_result(migrate(&config).await)
+            report_result(result)
         }
     }
 }
@@ -133,35 +126,102 @@ async fn serve(config: &Config, host: IpAddr, port: u16) -> Result<(), Box<dyn s
         .with_writer(std::io::stderr)
         .try_init();
     let pool = pool(config)?;
+    let gateway = payments::build_gateway(&config.payment, &pool);
+    let store = RoomStore::new(pool.clone(), Arc::new(EngineCompute::new()));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sweep_handle = tokio::spawn(sweep(
+        store,
+        gateway.clone(),
+        config.result_retention(),
+        config.sweep_interval(),
+        RefundPolicy::with_backoff(config.refund_backoff()),
+        shutdown_rx,
+    ));
     let pool_for_close = pool.clone();
-
     let public_origin = match std::env::var("PUBLIC_ORIGIN") {
         Ok(val) if !val.trim().is_empty() => config.public_origin.clone(),
         _ => format!("http://{host}:{port}"),
     };
-    let enclave: Option<std::sync::Arc<dyn app::enclave::EnclaveClient>> =
-        match config.enclave.as_ref() {
-            Some(enclave_cfg) => {
-                let client = app::enclave::HttpEnclave::connect(enclave_cfg, config.env).await?;
-                Some(std::sync::Arc::new(client))
-            }
-            None => None,
-        };
+    let enclave: Option<Arc<dyn app::enclave::EnclaveClient>> = match config.enclave.as_ref() {
+        Some(enclave_cfg) => {
+            let client = app::enclave::HttpEnclave::connect(enclave_cfg, config.env).await?;
+            Some(Arc::new(client))
+        }
+        None => None,
+    };
     let agent_config = app::agent::AgentConfig {
         public_origin,
         enclave_origin: config.enclave_origin.clone(),
         allow_loopback_push_for_tests: config.allow_loopback_push_for_tests,
     };
 
-    let app = app::http::router_with_config(pool, agent_config, enclave);
+    let app = app::http::router_with_config(pool.clone(), agent_config, enclave).merge(
+        app::http::pay::routes(PayState {
+            pool,
+            gateway,
+            trial_deposit_won: config.trial_deposit_won,
+        }),
+    );
     let addr = SocketAddr::from((host, port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
         .await?;
+    if let Err(err) = sweep_handle.await {
+        tracing::error!(error = %err, "sweep task join failed");
+    }
     pool_for_close.close().await;
     Ok(())
+}
+
+async fn sweep(
+    store: RoomStore,
+    gateway: Arc<dyn PaymentGateway>,
+    retention: time::Duration,
+    interval: Duration,
+    refund_policy: RefundPolicy,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tick.tick() => {}
+        }
+        let now = OffsetDateTime::now_utc();
+        match store.expire_due(now).await {
+            Ok(0) => {}
+            Ok(expired) => tracing::info!(expired, "expired overdue rooms"),
+            Err(err) => tracing::error!(error = %err, "expiring overdue rooms failed"),
+        }
+        match sweep_due(store.pool(), gateway.as_ref(), &refund_policy, now).await {
+            Ok(report) if report.refunded == 0 && report.failed == 0 => {}
+            Ok(report) => tracing::info!(
+                refunded = report.refunded,
+                failed = report.failed,
+                "processed due refunds"
+            ),
+            Err(err) => tracing::error!(error = %err, "processing due refunds failed"),
+        }
+        match store.sweep_retention(now, retention).await {
+            Ok(0) => {}
+            Ok(swept) => tracing::info!(swept, "swept expired room results"),
+            Err(err) => tracing::error!(error = %err, "sweeping room results failed"),
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -203,4 +263,25 @@ async fn run_directory(
     let result = cli::directory::run(pool.clone(), command).await;
     pool.close().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_refunds_and_bench_pay_subcommands() {
+        assert!(Cli::try_parse_from(["tutor-agent", "refunds", "list", "--failed"]).is_ok());
+        assert!(Cli::try_parse_from(["tutor-agent", "refunds", "sweep"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "tutor-agent",
+                "refunds",
+                "retry",
+                "00000000-0000-0000-0000-000000000001",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["tutor-agent", "bench", "pay", "--webhooks", "500"]).is_ok());
+    }
 }
