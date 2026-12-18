@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}공개 매칭 공식 · agent.openedu4u.com{% endblock %}
+{% block page_id %}method{% endblock %}
+{% block content %}
+<div class="content">
+<div class="stack-8">
+<span class="chip chip-green">투명성 원칙 · 결정적 공식 공개</span>
+<h1 class="h1">모든 튜터는 같은 공개 공식으로 순위가 계산돼요</h1>
+<p class="lead">오픈에듀 소속 여부(<code>open_edu_affiliated</code>)는 모든 공개 카드와 매칭 리포트에 반드시 표시되지만, 랭킹 점수 계산에는 <strong>0점(가산점 없음)</strong>으로 구조적으로 제외돼요.</p>
+</div>
+
+<section class="card card-green">
+<p class="eyebrow">오픈에듀 중립성 원칙 (Decision 8)</p>
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">open_edu_affiliated 가산점</span><span class="kv-v tnum">0점 (zero boost)</span></div>
+<div class="kv-row"><span class="kv-k">동점 정렬 기준</span><span class="kv-v">결정적 tutor_id 오름차순</span></div>
+<div class="kv-row"><span class="kv-k">수업료 구간 폭</span><span class="kv-v tnum">{{ narrowest_band_display }} / 시간</span></div>
+<div class="kv-row"><span class="kv-k">최대 합산 점수</span><span class="kv-v tnum">{{ max_total_score }}점</span></div>
+</div>
+<p class="sub">동일한 조건의 오픈에듀 소속 튜터와 독립 튜터는 매칭 엔진에서 정확히 같은 점수를 받아요.</p>
+</section>
+
+<section class="card">
+<p class="eyebrow">튜터 탐색 랭킹 가중치 (engine::PUBLISHED_WEIGHTS)</p>
+<div class="table-wrap">
+<table class="weights-table">
+<thead>
+<tr>
+<th>평가 항목</th>
+<th>세부 조건</th>
+<th class="num">가중치</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>목표 트랙 일치</td>
+<td>지원 트랙 포함 (기본)</td>
+<td class="num">{{ weights.goal_track_supported }}점</td>
+</tr>
+<tr>
+<td>트랙-튜터 성향 적합</td>
+<td>1순위 / 2순위 / 3순위</td>
+<td class="num">{{ weights.goal_track_archetype_primary }} / {{ weights.goal_track_archetype_secondary }} / {{ weights.goal_track_archetype_tertiary }}점</td>
+</tr>
+<tr>
+<td>FLCAS·WTC 학습자 성향</td>
+<td>최적 / 우수 / 보통 / 낮음</td>
+<td class="num">{{ weights.learner_archetype_strong }} / {{ weights.learner_archetype_good }} / {{ weights.learner_archetype_moderate }} / {{ weights.learner_archetype_low }}점</td>
+</tr>
+<tr>
+<td>수업 방식 일치</td>
+<td>정확 일치 / 하이브리드 호환</td>
+<td class="num">{{ weights.modality_exact }} / {{ weights.modality_compatible }}점</td>
+</tr>
+<tr>
+<td>지역 구간 일치</td>
+<td>대면·하이브리드 동일 권역</td>
+<td class="num">{{ weights.district_exact }}점</td>
+</tr>
+<tr>
+<td>수업료 구간 호환</td>
+<td>여유 겹침 / 경계 겹침</td>
+<td class="num">{{ weights.fee_strong_overlap }} / {{ weights.fee_tight_overlap }}점</td>
+</tr>
+<tr>
+<td>주간 가용 밀도</td>
+<td>매우 넓음 / 넓음 / 보통 / 제한</td>
+<td class="num">{{ weights.density_wide }} / {{ weights.density_open }} / {{ weights.density_moderate }} / {{ weights.density_limited }}점</td>
+</tr>
+<tr>
+<td>검증 배지</td>
+<td>간편인증·자격 검증 완료</td>
+<td class="num">{{ weights.verification_verified }}점</td>
+</tr>
+<tr>
+<td>오픈에듀 소속 여부</td>
+<td><code>open_edu_affiliated</code> (표시 전용)</td>
+<td class="num">0점</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="card">
+<p class="eyebrow">2만 원/시간 거친 구간화 &amp; 역산 방지 (no_inversion)</p>
+<ul class="bullet-list">
+<li>학습자의 최대 예산 상한과 튜터의 최소 수업료 하한은 비교 전에 모두 <strong>{{ narrowest_band_display }}</strong> 단위 격자로 변환돼요.</li>
+<li>공유되는 <code>MatchReport</code>에는 호환 등급(<code>StrongOverlap</code>, <code>TightOverlap</code>, <code>SmallGap</code>, <code>OutOfRange</code>)과 구간 제안만 포함되며 정확한 숫자는 출력되지 않아요.</li>
+<li>10,000쌍 무작위 테스트와 반복 방 탐색 테스트(<code>no_inversion</code>)로 어느 한쪽도 상대의 정확한 금액을 2만 원 미만으로 좁힐 수 없음을 매 빌드마다 검증해요.</li>
+</ul>
+</section>
+
+<div class="actions">
+<a class="btn" href="/connect">AI 에이전트 연결 방법 보기</a>
+<a class="btn btn-secondary" href="/">홈으로 돌아가기</a>
+</div>
+</div>
+{% endblock %}

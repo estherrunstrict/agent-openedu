@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}최종 동의 및 검증 · agent.openedu4u.com{% endblock %}
+{% block page_id %}consent{% endblock %}
+{% block token %}{{ token }}{% endblock %}
+{% block room_status %}{{ room_status }}{% endblock %}
+{% block content %}
+<div class="content">
+<div class="stack-8">
+<div class="chip-row">
+<span class="chip chip-indigo">{{ side_label }} 확인 화면</span>
+{% if is_verified %}
+<span class="chip chip-green">간편인증 검증 (VERIFIED)</span>
+{% else %}
+<span class="chip chip-gray">자가 입력 (SELF_DECLARED)</span>
+{% endif %}
+{% if open_edu_affiliated %}
+<span class="chip chip-green">오픈에듀 소속 튜터</span>
+{% else %}
+<span class="chip chip-gray">독립 튜터</span>
+{% endif %}
+</div>
+<h1 class="h1">에이전트 합의 조건을 확인하고 직접 승인해 주세요</h1>
+<p class="lead">양측 AI 에이전트가 체험 수업 조건에 합의했어요. 최종 승인과 연락처 공개는 오직 사람만 진행할 수 있어요.</p>
+</div>
+
+<div class="alert alert-amber" role="alert" data-missing-key hidden>
+<p class="alert-title">방 암호화 키(#key)가 링크에 없어요</p>
+<p class="alert-body">현재 링크가 불완전해 승인을 진행할 수 없어요. AI 에이전트가 안내한 원래 매칭 링크를 그대로 다시 열어 주세요.</p>
+</div>
+
+<section class="card">
+<p class="eyebrow">합의된 매칭 요약 (구간 정보)</p>
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">매칭 적합도</span><span class="kv-v">{{ fit_tier_label }}</span></div>
+<div class="kv-row"><span class="kv-k">커리큘럼 적합도</span><span class="kv-v">{{ curriculum_fit_label }}</span></div>
+<div class="kv-row"><span class="kv-k">수업료 구간 (시간당)</span><span class="kv-v tnum">{{ fee_band_display }}</span></div>
+<div class="kv-row"><span class="kv-k">합의된 체험 일정</span><span class="kv-v">{{ trial_slot_display }}</span></div>
+<div class="kv-row"><span class="kv-k">검증 수준</span><span class="kv-v">{{ verification_level_label }}</span></div>
+<div class="kv-row"><span class="kv-k">오픈에듀 소속 여부</span><span class="kv-v">{{ affiliation_display }}</span></div>
+</div>
+<p class="help">오픈에듀 소속 여부는 투명하게 공개되며 매칭 점수에 가산점이 없어요. (<a href="/method">공식 보기</a>)</p>
+</section>
+
+<section class="card card-subtle">
+<p class="eyebrow">상대방에게 계속 숨겨지는 항목</p>
+<ul class="bullet-list">
+<li>학습자의 정확한 최대 예산 상한</li>
+<li>튜터의 정확한 최소 수업료 하한</li>
+<li>원본 신분·자격 조회 자료 (Enclave 메모리에서만 확인 후 즉시 파기)</li>
+<li>양측 최종 승인 완료 전까지의 실제 연락처</li>
+</ul>
+</section>
+
+{% if is_verified %}
+<section class="card card-subtle">
+<p class="eyebrow">다음 단계: 독립 보안 영역(Enclave) 본인 확인</p>
+<p class="sub">아래 동의 버튼을 누르면 독립 보안 도메인(<code>auth.agent.openedu4u.com</code>)으로 이동해 간편인증({{ verification_checks_display }})을 진행해요. 앱 서버는 원본 신분 정보를 보지 않아요.</p>
+</section>
+{% else %}
+<section class="card">
+<p class="eyebrow">연결 완료 시 상호 공개할 연락 수단 (선택)</p>
+<div class="field">
+<label class="field-label" for="consent-contact">카카오톡 ID 또는 이메일</label>
+<span class="input-wrap"><input id="consent-contact" name="contact_channel" type="text" maxlength="128" placeholder="예: kakao:openedu_learner"></span>
+<p class="help">상대방도 최종 승인을 완료해 연결(CONNECTED)될 때만 화면에 표시돼요.</p>
+</div>
+</section>
+{% endif %}
+
+<div class="alert" role="alert" data-action-error hidden>
+<p class="alert-title">처리를 완료하지 못했어요</p>
+<p class="alert-body" data-action-error-text></p>
+</div>
+
+<div class="actions">
+<button type="button" class="btn" data-action="consent" data-needs-key>{% if is_verified %}동의하고 간편인증 진행하기{% else %}동의하고 진행하기{% endif %}</button>
+<button type="button" class="btn btn-danger-outline" data-action="decline">거절 및 파기</button>
+<p class="help center">남은 유효기간: {{ days_left }}일 (7일 내 미연결 시 자동 만료 및 전액 환불)</p>
+</div>
+</div>
+{% endblock %}

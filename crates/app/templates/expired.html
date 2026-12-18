@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ page_title }} · agent.openedu4u.com{% endblock %}
+{% block page_id %}expired{% endblock %}
+{% block room_status %}{{ room_status }}{% endblock %}
+{% block content %}
+<div class="content">
+<div class="stack-8">
+<span class="chip chip-gray">{{ status_chip }}</span>
+<h1 class="h1">{{ heading }}</h1>
+<p class="lead">{{ summary }}</p>
+</div>
+
+<section class="card">
+<p class="eyebrow">데이터 파기 및 환불 안내</p>
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">방 상태</span><span class="kv-v">{{ room_status }}</span></div>
+<div class="kv-row"><span class="kv-k">봉인 제약 데이터</span><span class="kv-v">즉시 파기 완료</span></div>
+<div class="kv-row"><span class="kv-k">예치금 환불 상태</span><span class="kv-v">{{ refund_status_label }}</span></div>
+</div>
+<p class="sub">새로운 매칭이 필요하면 개인 AI 에이전트를 통해 새 블라인드 매칭 방을 열 수 있어요.</p>
+</section>
+
+<div class="actions">
+<a class="btn btn-secondary" href="/">홈으로 돌아가기</a>
+</div>
+</div>
+{% endblock %}

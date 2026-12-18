@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use askama::Template;
 use enclave::{
-    AttestationNonce, AuthMethod, AuthPoll, CombineError, DisclosureChoice, Disclosures,
+    AttestationNonce, AuthMethod, AuthPoll, CheckKind, CombineError, DisclosureChoice, Disclosures,
     FakeProvider, Identity, KeyRing, MatchToken, PartyAnswers, PartyHeader, PartyToken,
-    ProviderError, RoomId, Secret, SessionError, SessionId, SessionSpec, SessionStore, Side,
-    TokenError, UnixSeconds, VerificationLevel, combine, refresh,
+    ProviderError, RoomId, Secret, SessionError, SessionId, SessionPhase, SessionSpec,
+    SessionStore, Side, TokenError, UnixSeconds, VerificationLevel, combine, refresh,
 };
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -27,12 +28,51 @@ const HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self';
 
 const HSTS: &str = "max-age=31536000; includeSubDomains";
 
+fn encode_check(kind: CheckKind) -> u8 {
+    match kind {
+        CheckKind::Identity => 1,
+        CheckKind::BusinessRegistration => 2,
+        CheckKind::PersonalTutorRegistration => 3,
+    }
+}
+
+fn decode_check(code: u8) -> Option<CheckKind> {
+    match code {
+        1 => Some(CheckKind::Identity),
+        2 => Some(CheckKind::BusinessRegistration),
+        3 => Some(CheckKind::PersonalTutorRegistration),
+        _ => None,
+    }
+}
+
+fn check_label(kind: CheckKind) -> &'static str {
+    match kind {
+        CheckKind::Identity => "간편인증 본인 확인",
+        CheckKind::BusinessRegistration => "국세청 사업자등록 상태 확인",
+        CheckKind::PersonalTutorRegistration => "교육청 개인과외교습자 등록 확인",
+    }
+}
+
+fn failed_check_label(kind: CheckKind) -> &'static str {
+    match kind {
+        CheckKind::Identity => "본인 확인 필요",
+        CheckKind::BusinessRegistration => "사업자등록 확인 필요",
+        CheckKind::PersonalTutorRegistration => "개인과외교습자 등록 확인 필요",
+    }
+}
+
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct WebMeta {
     return_url: Option<String>,
     handle: Option<String>,
+    failed_checks: Vec<u8>,
     #[zeroize(skip)]
     expires_at: UnixSeconds,
+}
+
+struct WebPageMeta {
+    handle: Option<String>,
+    failed_checks: Vec<CheckKind>,
 }
 
 #[derive(Default)]
@@ -68,6 +108,25 @@ impl WebSessions {
         }
     }
 
+    fn set_failed_checks(&self, id: &SessionId, failed_checks: &[CheckKind]) {
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(meta) = guard.get_mut(id) {
+            meta.failed_checks = failed_checks.iter().copied().map(encode_check).collect();
+        }
+    }
+
+    fn page_meta(&self, id: &SessionId) -> Option<WebPageMeta> {
+        let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(id).map(|meta| WebPageMeta {
+            handle: meta.handle.clone(),
+            failed_checks: meta
+                .failed_checks
+                .iter()
+                .filter_map(|&code| decode_check(code))
+                .collect(),
+        })
+    }
+
     fn get_return_url(&self, id: &SessionId) -> Option<String> {
         let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         guard.get(id).and_then(|m| m.return_url.clone())
@@ -91,6 +150,35 @@ pub struct EnclaveState {
     pub match_ttl_secs: i64,
     pub dev_fake: Option<Arc<FakeProvider>>,
     pub app_origin: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "identity.html")]
+struct IdentityPage {
+    session_id: String,
+    side: &'static str,
+    side_label: &'static str,
+    fee_label: &'static str,
+    default_fee_man: u16,
+    check_labels: Vec<&'static str>,
+    is_dev_fake: bool,
+}
+
+#[derive(Template)]
+#[template(path = "approve.html")]
+struct ApprovePage {
+    session_id: String,
+    side: &'static str,
+    ready: bool,
+    fake_approve_path: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "notice.html")]
+struct NoticePage {
+    session_id: String,
+    side: &'static str,
+    failed_checks: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -195,6 +283,26 @@ async fn dispatch(state: Arc<EnclaveState>, req: Request<Incoming>) -> Response<
 
     if *method == Method::GET && path == "/v1/health" {
         return json_static(StatusCode::OK, r#"{"status":"ok"}"#);
+    }
+
+    if *method == Method::GET && path == "/static/auth.js" {
+        return static_asset(
+            include_bytes!("../static/auth.js"),
+            "text/javascript; charset=utf-8",
+        );
+    }
+
+    if *method == Method::GET && path == "/static/auth.css" {
+        return static_asset(
+            include_bytes!("../static/auth.css"),
+            "text/css; charset=utf-8",
+        );
+    }
+
+    if *method == Method::GET
+        && let Some(rest) = path.strip_prefix("/s/")
+    {
+        return handle_page(&state, rest);
     }
 
     if *method == Method::GET && path == "/v1/attestation" {
@@ -316,6 +424,7 @@ async fn dispatch(state: Arc<EnclaveState>, req: Request<Incoming>) -> Response<
                     WebMeta {
                         return_url: req.return_url,
                         handle: None,
+                        failed_checks: Vec::new(),
                         expires_at: retain_until,
                     },
                     now,
@@ -412,7 +521,14 @@ async fn dispatch(state: Arc<EnclaveState>, req: Request<Incoming>) -> Response<
             "finish" => {
                 drop(body);
                 match state.sessions.finish(&sid).await {
-                    Ok(preview) => json_reply(StatusCode::OK, &preview),
+                    Ok(preview) => {
+                        if preview.requires_disclosure {
+                            state
+                                .web_sessions
+                                .set_failed_checks(&sid, &preview.failed_checks);
+                        }
+                        json_reply(StatusCode::OK, &preview)
+                    }
                     Err(err) => {
                         let return_url = is_terminal_error(err)
                             .then(|| state.web_sessions.get_return_url(&sid))
@@ -460,6 +576,166 @@ async fn dispatch(state: Arc<EnclaveState>, req: Request<Incoming>) -> Response<
     }
 
     error_reply(StatusCode::NOT_FOUND, "not_found")
+}
+
+fn handle_page(state: &EnclaveState, rest: &str) -> Response<Full<Bytes>> {
+    let (id_hex, sub) = match rest.split_once('/') {
+        Some((id, sub)) if !sub.contains('/') => (id, Some(sub)),
+        Some(_) => return session_ended_page(StatusCode::NOT_FOUND),
+        None => (rest, None),
+    };
+    let Some(sid) = SessionId::parse_hex(id_hex) else {
+        return session_ended_page(StatusCode::NOT_FOUND);
+    };
+    let snapshot = match state.sessions.inspect(&sid) {
+        Ok(snap) => snap,
+        Err(err @ (SessionError::Expired | SessionError::RoomExpired | SessionError::NotFound)) => {
+            if let Some(url) = state.web_sessions.get_return_url(&sid) {
+                let reason = if matches!(err, SessionError::NotFound) {
+                    "session_expired"
+                } else {
+                    session_error_reason(err)
+                };
+                return redirect(&format!("{url}?e={reason}"));
+            }
+            let status = if matches!(err, SessionError::NotFound) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::GONE
+            };
+            return session_ended_page(status);
+        }
+        Err(_) => return session_ended_page(StatusCode::NOT_FOUND),
+    };
+    let meta = state.web_sessions.page_meta(&sid);
+    let sid_hex = sid.to_hex();
+    let has_failed_checks = meta.as_ref().is_some_and(|m| !m.failed_checks.is_empty());
+    let side = snapshot.side.as_str();
+    let (side_label, fee_label, default_fee_man) = match snapshot.side {
+        Side::Seeker => ("학습자·학부모", "희망 시간당 예산 상한", 8),
+        Side::Tutor => ("튜터", "최소 시간당 수업료 하한", 6),
+    };
+
+    match sub {
+        None => match snapshot.phase {
+            SessionPhase::Open => {
+                let check_labels = snapshot
+                    .level
+                    .canonical_checks()
+                    .into_iter()
+                    .map(check_label)
+                    .collect();
+                render_template(IdentityPage {
+                    session_id: sid_hex,
+                    side,
+                    side_label,
+                    fee_label,
+                    default_fee_man,
+                    check_labels,
+                    is_dev_fake: state.dev_fake.is_some(),
+                })
+            }
+            SessionPhase::Authing | SessionPhase::Collecting { .. } | SessionPhase::Finishing => {
+                redirect(&format!("/s/{sid_hex}/approve"))
+            }
+            SessionPhase::AwaitingDisclosure => redirect(&format!("/s/{sid_hex}/notice")),
+            SessionPhase::ReadyToMint if has_failed_checks => {
+                redirect(&format!("/s/{sid_hex}/notice"))
+            }
+            SessionPhase::ReadyToMint => redirect(&format!("/s/{sid_hex}/approve")),
+        },
+        Some("approve") => match snapshot.phase {
+            SessionPhase::Open => redirect(&format!("/s/{sid_hex}")),
+            SessionPhase::AwaitingDisclosure => redirect(&format!("/s/{sid_hex}/notice")),
+            SessionPhase::ReadyToMint if has_failed_checks => {
+                redirect(&format!("/s/{sid_hex}/notice"))
+            }
+            SessionPhase::ReadyToMint => render_template(ApprovePage {
+                session_id: sid_hex,
+                side,
+                ready: true,
+                fake_approve_path: None,
+            }),
+            SessionPhase::Authing | SessionPhase::Collecting { .. } | SessionPhase::Finishing => {
+                let fake_approve_path = state.dev_fake.as_ref().and_then(|_| {
+                    meta.as_ref()
+                        .and_then(|m| m.handle.as_deref())
+                        .map(|h| format!("/dev/approve/{h}?s={sid_hex}"))
+                });
+                render_template(ApprovePage {
+                    session_id: sid_hex,
+                    side,
+                    ready: false,
+                    fake_approve_path,
+                })
+            }
+        },
+        Some("notice") => match snapshot.phase {
+            SessionPhase::Open => redirect(&format!("/s/{sid_hex}")),
+            SessionPhase::Authing | SessionPhase::Collecting { .. } | SessionPhase::Finishing => {
+                redirect(&format!("/s/{sid_hex}/approve"))
+            }
+            SessionPhase::AwaitingDisclosure | SessionPhase::ReadyToMint => {
+                let failed_checks: Vec<&'static str> = meta
+                    .as_ref()
+                    .map(|m| {
+                        m.failed_checks
+                            .iter()
+                            .copied()
+                            .map(failed_check_label)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if failed_checks.is_empty() {
+                    redirect(&format!("/s/{sid_hex}/approve"))
+                } else {
+                    render_template(NoticePage {
+                        session_id: sid_hex,
+                        side,
+                        failed_checks,
+                    })
+                }
+            }
+        },
+        Some(_) => session_ended_page(StatusCode::NOT_FOUND),
+    }
+}
+
+fn render_template(page: impl Template) -> Response<Full<Bytes>> {
+    match page.render() {
+        Ok(html) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Full::new(Bytes::from(html)))
+            .expect("valid html response"),
+        Err(_) => error_reply(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+fn session_ended_page(status: StatusCode) -> Response<Full<Bytes>> {
+    let html = r#"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>인증 세션 종료 · auth.agent.openedu4u.com</title><link rel="stylesheet" href="/static/auth.css"></head><body><div class="app"><main><header class="top"><span class="brand">auth.agent.<span class="brand-accent">openedu4u.com</span></span><span class="top-title">세션 종료</span></header><div class="content"><div class="card"><h1 class="h1">인증 세션이 만료되었거나 찾을 수 없어요</h1><p class="sub">에이전트가 안내한 원래 매칭 방 링크에서 다시 시작해 주세요.</p></div></div></main></div></body></html>"#;
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Full::new(Bytes::from_static(html.as_bytes())))
+        .expect("valid html response")
+}
+
+fn redirect(location: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, location)
+        .body(Full::new(Bytes::new()))
+        .expect("valid redirect response")
+}
+
+fn static_asset(bytes: &'static [u8], content_type: &'static str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .body(Full::new(Bytes::from_static(bytes)))
+        .expect("valid static response")
 }
 
 pub(crate) fn normalize_origin(raw: &str) -> Option<String> {
@@ -784,5 +1060,82 @@ mod tests {
             combine_error_reply(CombineError::HeldNotRefreshable).status(),
             StatusCode::CONFLICT
         );
+    }
+
+    #[test]
+    fn browser_pages_and_static_assets_render_with_strict_security_headers() {
+        let fake = Arc::new(FakeProvider::new());
+        let sessions = Arc::new(SessionStore::new(
+            fake.clone(),
+            SessionStore::DEFAULT_LIMITS,
+        ));
+        let keys = Arc::new(KeyRing::single(enclave::EnclaveKeys::ephemeral()));
+        let web_sessions = Arc::new(WebSessions::new());
+        let now = UnixSeconds::now();
+        let spec = SessionSpec {
+            room_id: RoomId::generate(),
+            side: Side::Tutor,
+            level: VerificationLevel::with_checks([
+                CheckKind::Identity,
+                CheckKind::BusinessRegistration,
+            ]),
+            room_expires_at: now.checked_add_secs(3600).unwrap(),
+        };
+        let (sid, exp) = sessions.create(spec).unwrap();
+        web_sessions.insert(
+            sid.clone(),
+            WebMeta {
+                return_url: Some(format!("http://127.0.0.1:3000/r/{}/return", "a".repeat(64))),
+                handle: Some("fake-handle123".to_owned()),
+                failed_checks: vec![encode_check(CheckKind::BusinessRegistration)],
+                expires_at: exp.checked_add_secs(600).unwrap(),
+            },
+            now,
+        );
+        let state = EnclaveState {
+            keys,
+            sessions,
+            web_sessions,
+            match_ttl_secs: 3600,
+            dev_fake: Some(fake),
+            app_origin: Some("http://127.0.0.1:3000".to_owned()),
+        };
+
+        let id_resp = with_security_headers(handle_page(&state, &sid.to_hex()), false);
+        assert_eq!(id_resp.status(), StatusCode::OK);
+        assert_eq!(
+            id_resp
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let csp = id_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+
+        let missing = handle_page(&state, "not-valid-hex");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let css = with_security_headers(
+            static_asset(
+                include_bytes!("../static/auth.css"),
+                "text/css; charset=utf-8",
+            ),
+            false,
+        );
+        assert_eq!(css.status(), StatusCode::OK);
+        let js = with_security_headers(
+            static_asset(
+                include_bytes!("../static/auth.js"),
+                "text/javascript; charset=utf-8",
+            ),
+            false,
+        );
+        assert_eq!(js.status(), StatusCode::OK);
     }
 }
