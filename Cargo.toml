@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["crates/engine", "crates/enclave", "crates/enclave-server", "crates/app"]
+
+[profile.release]
+panic = "abort"
