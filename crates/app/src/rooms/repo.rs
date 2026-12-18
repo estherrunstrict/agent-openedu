@@ -662,6 +662,15 @@ impl RoomStore {
             .execute(&mut *tx)
             .await?;
             sqlx::query(
+                "UPDATE payments
+                 SET status = 'REFUND_DUE', updated_at = $2
+                 WHERE room_id = ANY($1) AND status = 'CONFIRMED'",
+            )
+            .bind(&ids)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
                 "INSERT INTO room_events (room_id, event, from_status, to_status, created_at)
                  SELECT id, 'TTL_EXPIRED', from_status, 'EXPIRED', $3
                  FROM unnest($1::uuid[], $2::text[]) AS t(id, from_status)",
@@ -672,6 +681,95 @@ impl RoomStore {
             .execute(&mut *tx)
             .await?;
 
+            tx.commit().await?;
+            total += batch_len as u64;
+            if (batch_len as i64) < SWEEP_BATCH_SIZE {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    pub async fn sweep_retention(
+        &self,
+        now: OffsetDateTime,
+        retention: time::Duration,
+    ) -> Result<u64, RoomError> {
+        let mut total = 0u64;
+        let cutoff = now - retention;
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let due: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM match_rooms
+                 WHERE status = 'CONNECTED'
+                   AND coalesce(connected_at, updated_at) <= $1
+                   AND match_report IS NOT NULL
+                 ORDER BY coalesce(connected_at, updated_at)
+                 LIMIT $2
+                 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(cutoff)
+            .bind(SWEEP_BATCH_SIZE)
+            .fetch_all(&mut *tx)
+            .await?;
+            if due.is_empty() {
+                break;
+            }
+            let batch_len = due.len();
+            sqlx::query(
+                "UPDATE match_rooms
+                 SET match_report = NULL, updated_at = $2
+                 WHERE id = ANY($1)",
+            )
+            .bind(&due)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE room_parties
+                 SET private_advice = NULL
+                 WHERE room_id = ANY($1) AND private_advice IS NOT NULL",
+            )
+            .bind(&due)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            total += batch_len as u64;
+            if (batch_len as i64) < SWEEP_BATCH_SIZE {
+                break;
+            }
+        }
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let due: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT r.id
+                 FROM (
+                     SELECT DISTINCT room_id FROM room_parties
+                     WHERE private_advice IS NOT NULL
+                 ) p
+                 JOIN match_rooms r ON r.id = p.room_id
+                 WHERE r.status = 'CONNECTED'
+                   AND coalesce(r.connected_at, r.updated_at) <= $1
+                 ORDER BY r.id
+                 LIMIT $2
+                 FOR UPDATE OF r SKIP LOCKED",
+            )
+            .bind(cutoff)
+            .bind(SWEEP_BATCH_SIZE)
+            .fetch_all(&mut *tx)
+            .await?;
+            if due.is_empty() {
+                break;
+            }
+            let batch_len = due.len();
+            sqlx::query(
+                "UPDATE room_parties
+                 SET private_advice = NULL
+                 WHERE room_id = ANY($1) AND private_advice IS NOT NULL",
+            )
+            .bind(&due)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             total += batch_len as u64;
             if (batch_len as i64) < SWEEP_BATCH_SIZE {
@@ -912,6 +1010,130 @@ fn is_terminal(status: RoomStatus) -> bool {
     )
 }
 
+pub(crate) async fn transition_pending_payment_in(
+    tx: &mut Transaction<'_, Postgres>,
+    room_id: RoomId,
+    level: &VerificationLevel,
+    event: &RoomEvent,
+    now: OffsetDateTime,
+) -> Result<TransitionOutcome, RoomError> {
+    let room = Room {
+        level: level.clone(),
+        phase: RoomPhase::PendingPayment,
+    };
+    apply_direct_in(
+        tx,
+        RoomRef {
+            id: room_id,
+            room: &room,
+            now,
+        },
+        event,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn expire_active_locked_room_in(
+    tx: &mut Transaction<'_, Postgres>,
+    room_id: RoomId,
+    from_status: RoomStatus,
+    now: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM sealed_inputs WHERE room_id = $1")
+        .bind(room_id.0)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE room_parties
+         SET private_advice = NULL
+         WHERE room_id = $1 AND private_advice IS NOT NULL",
+    )
+    .bind(room_id.0)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE match_rooms
+         SET status = 'EXPIRED', hold_state = NULL, updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(room_id.0)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO room_events (room_id, event, from_status, to_status, created_at)
+         VALUES ($1, 'TTL_EXPIRED', $2, 'EXPIRED', $3)
+         ON CONFLICT (room_id, event)
+             WHERE event IN (
+                 'ROOM_CREATED',
+                 'PAYMENT_CONFIRMED',
+                 'SECOND_SUBMITTED',
+                 'PROPOSAL_ACCEPTED',
+                 'ROOM_DECLINED',
+                 'TTL_EXPIRED'
+             )
+             DO NOTHING",
+    )
+    .bind(room_id.0)
+    .bind(from_status.as_str())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn expire_room_in(
+    tx: &mut Transaction<'_, Postgres>,
+    room_id: RoomId,
+    now: OffsetDateTime,
+) -> Result<bool, RoomError> {
+    let (room, ttl_anchor, _) = lock_room(tx, room_id).await?;
+    if !is_expirable(room.status()) || !is_overdue(ttl_anchor, now) {
+        return Ok(false);
+    }
+    apply_direct_in(
+        tx,
+        RoomRef {
+            id: room_id,
+            room: &room,
+            now,
+        },
+        &RoomEvent::TtlExpired,
+        None,
+    )
+    .await?;
+    Ok(true)
+}
+
+pub async fn record_refund_event_once_in(
+    tx: &mut Transaction<'_, Postgres>,
+    room_id: RoomId,
+    now: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM match_rooms
+         WHERE id = $1 AND status IN ('EXPIRED', 'DECLINED') AND paid_at IS NOT NULL",
+    )
+    .bind(room_id.0)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(status) = status else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO room_events (room_id, event, from_status, to_status, created_at)
+         VALUES ($1, 'REFUNDED', $2, $2, $3)
+         ON CONFLICT (room_id, event) WHERE event = 'REFUNDED' DO NOTHING",
+    )
+    .bind(room_id.0)
+    .bind(&status)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn expire_if_overdue(
     tx: &mut Transaction<'_, Postgres>,
     room_id: RoomId,
@@ -1087,7 +1309,15 @@ async fn apply_effects_and_update_in(
                 .await?;
             }
             Effect::MarkRefundDue => {
-                // Refund table lands in A6 (`migrations/0004_payments.sql`).
+                sqlx::query(
+                    "UPDATE payments
+                     SET status = 'REFUND_DUE', updated_at = $2
+                     WHERE room_id = $1 AND status = 'CONFIRMED'",
+                )
+                .bind(room_id.0)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?;
             }
             Effect::RecordEvent(_) => {}
         }
