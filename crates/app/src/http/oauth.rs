@@ -1,8 +1,10 @@
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 
 use crate::agent::AgentState;
@@ -29,14 +31,16 @@ pub async fn register_client(
     }
 }
 
-pub async fn authorize_get(
-    State(state): State<AgentState>,
-    Query(req): Query<AuthorizeRequest>,
-) -> Response {
-    match state.oauth.authorize(req).await {
-        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
-        Err(err) => oauth_error_response(err),
-    }
+pub async fn authorize_get() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST")],
+        Json(json!({
+            "error": "invalid_request",
+            "error_description": "GET /oauth/authorize is disabled; use POST /oauth/authorize with client authentication"
+        })),
+    )
+        .into_response()
 }
 
 pub async fn authorize_post(
@@ -44,7 +48,7 @@ pub async fn authorize_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let req: AuthorizeRequest = match parse_json_or_form(&headers, &body) {
+    let mut req: AuthorizeRequest = match parse_json_or_form(&headers, &body) {
         Ok(req) => req,
         Err(msg) => {
             return (
@@ -54,14 +58,26 @@ pub async fn authorize_post(
                 .into_response();
         }
     };
+    if let Err(err) = apply_basic_client_auth(&headers, &mut req.client_id, &mut req.client_secret)
+    {
+        return oauth_error_response(err);
+    }
     match state.oauth.authorize(req).await {
-        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
+        Ok(resp) => (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::PRAGMA, "no-cache"),
+            ],
+            Json(json!(resp)),
+        )
+            .into_response(),
         Err(err) => oauth_error_response(err),
     }
 }
 
 pub async fn token(State(state): State<AgentState>, headers: HeaderMap, body: Bytes) -> Response {
-    let req: TokenRequest = match parse_json_or_form(&headers, &body) {
+    let mut req: TokenRequest = match parse_json_or_form(&headers, &body) {
         Ok(req) => req,
         Err(msg) => {
             return (
@@ -71,6 +87,10 @@ pub async fn token(State(state): State<AgentState>, headers: HeaderMap, body: By
                 .into_response();
         }
     };
+    if let Err(err) = apply_basic_client_auth(&headers, &mut req.client_id, &mut req.client_secret)
+    {
+        return oauth_error_response(err);
+    }
     match state.oauth.exchange_code(req).await {
         Ok(resp) => (
             StatusCode::OK,
@@ -83,6 +103,54 @@ pub async fn token(State(state): State<AgentState>, headers: HeaderMap, body: By
             .into_response(),
         Err(err) => oauth_error_response(err),
     }
+}
+
+fn apply_basic_client_auth(
+    headers: &HeaderMap,
+    client_id: &mut String,
+    client_secret: &mut Option<String>,
+) -> Result<(), OAuthError> {
+    let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok(());
+    };
+    let Some(encoded) = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))
+    else {
+        return Err(OAuthError::InvalidClient(
+            "Authorization header on OAuth client endpoints must use Basic scheme",
+        ));
+    };
+    let decoded = BASE64_STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| OAuthError::InvalidClient("invalid Basic Authorization encoding"))?;
+    let pair = String::from_utf8(decoded)
+        .map_err(|_| OAuthError::InvalidClient("invalid UTF-8 in Basic Authorization"))?;
+    let (basic_id, basic_secret) = pair
+        .split_once(':')
+        .ok_or(OAuthError::InvalidClient("malformed Basic credentials"))?;
+    if basic_id.is_empty() || basic_secret.is_empty() {
+        return Err(OAuthError::InvalidClient("empty Basic credentials"));
+    }
+    if !client_id.is_empty() && client_id != basic_id {
+        return Err(OAuthError::InvalidClient(
+            "client_id mismatch between Authorization header and request body",
+        ));
+    }
+    if client_secret
+        .as_deref()
+        .is_some_and(|body_secret| body_secret != basic_secret)
+    {
+        return Err(OAuthError::InvalidClient(
+            "client_secret mismatch between Authorization header and request body",
+        ));
+    }
+    *client_id = basic_id.to_owned();
+    *client_secret = Some(basic_secret.to_owned());
+    Ok(())
 }
 
 pub async fn authenticate_bearer(

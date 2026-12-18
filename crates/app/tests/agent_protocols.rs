@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use app::agent::AgentConfig;
-use app::agent::a2a_push::verify_webhook_signature;
+use app::agent::a2a_push::{
+    PushDispatcher, PushPayload, PushPayloadMeta, verify_webhook_signature,
+};
 use app::agent::a2a_schema::{A2A_EXTENSIONS_HEADER, BLIND_MATCH_EXTENSION_URI, TaskState};
 use app::agent::oauth::pkce_s256_challenge;
 use app::config::{Config, ConfigError};
@@ -14,6 +16,8 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Uri, header};
 use hyper_util::client::legacy::Client;
@@ -106,13 +110,13 @@ impl TestServer {
                 &[],
                 &json!({
                     "redirect_uris": [redirect_uri],
-                    "role": role,
-                    "confidential": false
+                    "role": role
                 }),
             )
             .await;
         assert_eq!(status, 201, "register failed: {reg}");
         let client_id = reg["client_id"].as_str().unwrap().to_owned();
+        let client_secret = reg["client_secret"].as_str().unwrap().to_owned();
         let principal_id = Uuid::parse_str(reg["principal_id"].as_str().unwrap()).unwrap();
 
         let verifier = format!(
@@ -130,6 +134,7 @@ impl TestServer {
                 &json!({
                     "response_type": "code",
                     "client_id": client_id,
+                    "client_secret": client_secret,
                     "redirect_uri": redirect_uri,
                     "code_challenge": challenge,
                     "code_challenge_method": "S256",
@@ -150,6 +155,7 @@ impl TestServer {
                     "grant_type": "authorization_code",
                     "code": code,
                     "client_id": client_id,
+                    "client_secret": client_secret,
                     "redirect_uri": redirect_uri,
                     "code_verifier": verifier
                 }),
@@ -329,6 +335,10 @@ async fn discovery_agent_card_llms_txt_and_extension_negotiation(pool: PgPool) {
     assert_eq!(status, 200);
     let as_meta: Value = serde_json::from_str(&as_meta_raw).unwrap();
     assert_eq!(as_meta["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(
+        as_meta["token_endpoint_auth_methods_supported"],
+        json!(["client_secret_basic", "client_secret_post"])
+    );
 
     let (status, _, pr_meta_raw) = srv.get("/.well-known/oauth-protected-resource").await;
     assert_eq!(status, 200);
@@ -406,10 +416,75 @@ async fn oauth_pkce_single_use_replay_and_expired_token_rejected(pool: PgPool) {
         .await;
     assert_eq!(status, 201);
     let client_id = reg["client_id"].as_str().unwrap();
+    let client_secret = reg["client_secret"].as_str().unwrap();
+    assert!(
+        client_id.starts_with("cli_") && client_id.len() >= 47,
+        "client_id must be server-generated 256-bit token: {client_id}"
+    );
+    assert!(
+        client_secret.len() >= 43,
+        "client_secret must be 256-bit random token: {client_secret}"
+    );
+
+    let secret_plaintext_hits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM oauth_clients WHERE client_secret_hash IS NULL OR encode(client_secret_hash, 'hex') = $1",
+    )
+    .bind(client_secret)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        secret_plaintext_hits, 0,
+        "oauth_clients must store only SHA-256 hash of client_secret"
+    );
+
+    let (status, _, chosen_id_resp) = srv
+        .post_json(
+            "/oauth/register",
+            None,
+            &[],
+            &json!({
+                "client_id": "attacker_chosen_id",
+                "redirect_uris": [redirect_uri],
+                "role": "seeker"
+            }),
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "caller-chosen client_id must be rejected: {chosen_id_resp}"
+    );
+
+    let (status, _, evil_redirect_resp) = srv
+        .post_json(
+            "/oauth/register",
+            None,
+            &[],
+            &json!({
+                "redirect_uris": ["http://localhost.evil.example/cb"],
+                "role": "seeker"
+            }),
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "http://localhost.evil.example/cb must be rejected: {evil_redirect_resp}"
+    );
 
     let verifier = "pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz";
     let challenge = pkce_s256_challenge(verifier);
-    let (status, _, auth) = srv
+
+    let (get_auth_status, _, _) = srv
+        .get(&format!(
+            "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&code_challenge={challenge}&code_challenge_method=S256"
+        ))
+        .await;
+    assert_eq!(
+        get_auth_status, 405,
+        "GET /oauth/authorize must be disabled"
+    );
+
+    let (status, _, no_secret_auth) = srv
         .post_json(
             "/oauth/authorize",
             None,
@@ -423,10 +498,50 @@ async fn oauth_pkce_single_use_replay_and_expired_token_rejected(pool: PgPool) {
             }),
         )
         .await;
+    assert_eq!(
+        status, 401,
+        "/oauth/authorize without client_secret must return 401: {no_secret_auth}"
+    );
+
+    let (status, _, wrong_secret_auth) = srv
+        .post_json(
+            "/oauth/authorize",
+            None,
+            &[],
+            &json!({
+                "response_type": "code",
+                "client_id": client_id,
+                "client_secret": "wrong_secret_value",
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            }),
+        )
+        .await;
+    assert_eq!(
+        status, 401,
+        "/oauth/authorize with wrong client_secret must return 401: {wrong_secret_auth}"
+    );
+
+    let (status, _, auth) = srv
+        .post_json(
+            "/oauth/authorize",
+            None,
+            &[],
+            &json!({
+                "response_type": "code",
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            }),
+        )
+        .await;
     assert_eq!(status, 200);
     let code = auth["code"].as_str().unwrap();
 
-    let (status, _, tok) = srv
+    let (status, _, no_secret_tok) = srv
         .post_json(
             "/oauth/token",
             None,
@@ -440,8 +555,85 @@ async fn oauth_pkce_single_use_replay_and_expired_token_rejected(pool: PgPool) {
             }),
         )
         .await;
+    assert_eq!(
+        status, 401,
+        "/oauth/token without client_secret must return 401: {no_secret_tok}"
+    );
+
+    let (status, _, wrong_secret_tok) = srv
+        .post_json(
+            "/oauth/token",
+            None,
+            &[],
+            &json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": client_id,
+                "client_secret": "wrong_secret_value",
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier
+            }),
+        )
+        .await;
+    assert_eq!(
+        status, 401,
+        "/oauth/token with wrong client_secret must return 401: {wrong_secret_tok}"
+    );
+
+    let (status, _, tok) = srv
+        .post_json(
+            "/oauth/token",
+            None,
+            &[],
+            &json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier
+            }),
+        )
+        .await;
     assert_eq!(status, 200);
     let access_token = tok["access_token"].as_str().unwrap();
+
+    let basic_header = format!(
+        "Basic {}",
+        BASE64_STANDARD.encode(format!("{client_id}:{client_secret}"))
+    );
+    let (status, _, basic_auth) = srv
+        .post_json(
+            "/oauth/authorize",
+            None,
+            &[("authorization", &basic_header)],
+            &json!({
+                "response_type": "code",
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            }),
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "Basic auth /oauth/authorize failed: {basic_auth}"
+    );
+    let basic_code = basic_auth["code"].as_str().unwrap();
+    let (status, _, basic_tok) = srv
+        .post_json(
+            "/oauth/token",
+            None,
+            &[("authorization", &basic_header)],
+            &json!({
+                "grant_type": "authorization_code",
+                "code": basic_code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "Basic auth /oauth/token failed: {basic_tok}");
 
     let (status, _, hijack) = srv
         .post_json(
@@ -469,6 +661,7 @@ async fn oauth_pkce_single_use_replay_and_expired_token_rejected(pool: PgPool) {
                 "grant_type": "authorization_code",
                 "code": code,
                 "client_id": client_id,
+                "client_secret": client_secret,
                 "redirect_uri": redirect_uri,
                 "code_verifier": verifier
             }),
@@ -995,6 +1188,13 @@ async fn ssrf_idor_round_cap_and_pii_blocks_are_enforced(pool: PgPool) {
         "http://169.254.169.254/latest/meta-data/",
         "http://127.0.0.1:5432/",
         "http://10.0.0.5/internal",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[::127.0.0.1]/",
+        "http://0.0.0.1/",
+        "http://localhost.:5432/",
+        "http://127.1:5432/",
+        "http://2130706433:5432/",
+        "http://0x7f000001:5432/",
     ] {
         let (status, _, resp) = srv
             .post_json(
@@ -1200,6 +1400,14 @@ async fn ssrf_idor_round_cap_and_pii_blocks_are_enforced(pool: PgPool) {
             "card": sample_public_card(false)
         }),
         json!({
+            "bio": "Email me at tutor@example.com for private lessons",
+            "card": sample_public_card(false)
+        }),
+        json!({
+            "verification_badge": "verified",
+            "card": sample_public_card(false)
+        }),
+        json!({
             "card": {
                 "min_floor_won": 65000,
                 "tutor_archetype": "type_b_academic",
@@ -1277,6 +1485,75 @@ async fn ssrf_idor_round_cap_and_pii_blocks_are_enforced(pool: PgPool) {
         )
         .await;
     assert_eq!(status, 400, "agent must not accept human_consent: {resp}");
+
+    for camel_key in ["cardNumber", "humanConsent", "residentRegistrationNumber"] {
+        let (status, _, camel_resp) = srv
+            .post_json(
+                "/a2a",
+                Some(&seeker_tok),
+                &[],
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("no-{camel_key}"),
+                    "method": "message/send",
+                    "params": {
+                        "skill": "request_human_consent",
+                        "arguments": {
+                            "task_id": seeker_task_id,
+                            "participant_token": seeker_party_tok,
+                            camel_key: "forbidden"
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            status, 400,
+            "agent must reject camelCase human-only key {camel_key}: {camel_resp}"
+        );
+    }
+
+    let (status, _, tutor_open_resp) = srv
+        .post_json(
+            "/a2a",
+            Some(&tutor_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "tutor-cannot-open",
+                "method": "message/send",
+                "params": {
+                    "skill": "open_match_room",
+                    "arguments": { "tutor_id": tutor_id }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "tutor principal must not open a match room: {tutor_open_resp}"
+    );
+
+    let (status, _, bad_cancel_resp) = srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "bad-cancel-token",
+                "method": "tasks/cancel",
+                "params": {
+                    "id": seeker_task_id,
+                    "participant_token": tutor_party_tok
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "tasks/cancel with wrong participant_token must return 403: {bad_cancel_resp}"
+    );
 }
 
 #[sqlx::test(migrator = "app::MIGRATOR")]
@@ -1322,6 +1599,15 @@ async fn cross_protocol_seeker_mcp_to_tutor_a2a_with_url_elicitation(pool: PgPoo
             .expect("missing tool");
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
+    let publish_tool = tools
+        .iter()
+        .find(|t| t["name"] == "publish_tutor_card")
+        .expect("missing publish_tutor_card tool");
+    assert_eq!(
+        publish_tool["inputSchema"]["properties"]["verification_badge"]["enum"],
+        json!(["self_declared"]),
+        "MCP publish_tutor_card schema must not advertise verified self-attestation"
+    );
 
     let (status, _, _) = srv
         .post_json(
@@ -1593,6 +1879,46 @@ fn config_refuses_loopback_push_flag_in_production() {
             value: "true",
         }
     );
+}
+
+#[tokio::test]
+async fn push_delivery_ignores_stalled_unbounded_response_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\npartial")
+                .await;
+            // Hold the connection open indefinitely to prove the client does not hang or OOM.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let dispatcher = PushDispatcher::new(true);
+    let payload = PushPayload::new(
+        PushPayloadMeta {
+            task_id: Uuid::new_v4(),
+            room_id: None,
+            context_id: Uuid::new_v4(),
+            side: "tutor",
+            state: TaskState::Working,
+        },
+        Vec::new(),
+        None,
+        time::OffsetDateTime::now_utc(),
+    );
+
+    let url = format!("http://{addr}/hook");
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        dispatcher.deliver(&url, &[7u8; 32], &payload),
+    )
+    .await
+    .expect("push delivery hung reading unbounded response body");
+    assert!(res.is_ok(), "expected 200 OK delivery to succeed: {res:?}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hyper::Uri;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,15 +30,12 @@ pub struct RegisterClientRequest {
     pub role: PrincipalRole,
     #[serde(default)]
     pub principal_id: Option<Uuid>,
-    #[serde(default)]
-    pub confidential: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisteredClient {
     pub client_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_secret: Option<String>,
+    pub client_secret: String,
     pub redirect_uris: Vec<String>,
     pub principal_id: Uuid,
     pub role: PrincipalRole,
@@ -46,7 +44,10 @@ pub struct RegisteredClient {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthorizeRequest {
     pub response_type: String,
+    #[serde(default)]
     pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
     pub redirect_uri: String,
     pub code_challenge: String,
     pub code_challenge_method: String,
@@ -69,6 +70,7 @@ pub struct AuthorizeResponse {
 pub struct TokenRequest {
     pub grant_type: String,
     pub code: String,
+    #[serde(default)]
     pub client_id: String,
     pub redirect_uri: String,
     pub code_verifier: String,
@@ -155,6 +157,65 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub fn validate_redirect_uri(raw_uri: &str) -> Result<(), OAuthError> {
+    if raw_uri.is_empty() || raw_uri.len() > 2048 || raw_uri.chars().any(char::is_whitespace) {
+        return Err(OAuthError::InvalidRequest("malformed redirect_uri"));
+    }
+    if raw_uri.contains('#') {
+        return Err(OAuthError::InvalidRequest(
+            "redirect_uri must not contain a fragment",
+        ));
+    }
+    let uri: Uri = raw_uri
+        .parse()
+        .map_err(|_| OAuthError::InvalidRequest("malformed redirect_uri"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or(OAuthError::InvalidRequest("redirect_uri missing scheme"))?;
+    let authority = uri
+        .authority()
+        .ok_or(OAuthError::InvalidRequest("redirect_uri missing host"))?;
+    if authority.as_str().contains('@') {
+        return Err(OAuthError::InvalidRequest(
+            "redirect_uri must not contain userinfo",
+        ));
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return Err(OAuthError::InvalidRequest("redirect_uri missing host"));
+    }
+    match scheme {
+        "https" => Ok(()),
+        "http"
+            if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" =>
+        {
+            Ok(())
+        }
+        _ => Err(OAuthError::InvalidRequest(
+            "redirect_uri must use https:// or loopback http:// (localhost, 127.0.0.1, [::1])",
+        )),
+    }
+}
+
+fn verify_client_secret(
+    expected_secret_hash: Option<&[u8]>,
+    provided_secret: Option<&str>,
+) -> Result<(), OAuthError> {
+    let expected_hash =
+        expected_secret_hash.ok_or(OAuthError::InvalidClient("client has no configured secret"))?;
+    if expected_hash.len() != 32 {
+        return Err(OAuthError::InvalidClient("invalid client secret record"));
+    }
+    let provided = provided_secret
+        .filter(|s| !s.is_empty())
+        .ok_or(OAuthError::InvalidClient("client_secret required"))?;
+    let provided_hash = sha256_bytes(provided.as_bytes());
+    if !constant_time_eq(expected_hash, &provided_hash) {
+        return Err(OAuthError::InvalidClient("invalid client_secret"));
+    }
+    Ok(())
+}
+
 pub fn authorization_server_metadata(public_origin: &str) -> Value {
     let origin = public_origin.trim_end_matches('/');
     json!({
@@ -165,7 +226,7 @@ pub fn authorization_server_metadata(public_origin: &str) -> Value {
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         "scopes_supported": ["a2a", "mcp"]
     })
 }
@@ -195,39 +256,23 @@ impl OAuthStore {
         &self,
         req: RegisterClientRequest,
     ) -> Result<RegisteredClient, OAuthError> {
+        if req.client_id.is_some() {
+            return Err(OAuthError::InvalidRequest(
+                "client_id is server-generated and cannot be caller-supplied",
+            ));
+        }
         if req.redirect_uris.is_empty() {
             return Err(OAuthError::InvalidRequest(
                 "redirect_uris must include at least one URI",
             ));
         }
         for uri in &req.redirect_uris {
-            if !(uri.starts_with("https://")
-                || uri.starts_with("http://127.0.0.1")
-                || uri.starts_with("http://localhost"))
-            {
-                return Err(OAuthError::InvalidRequest(
-                    "redirect_uri must use https:// or loopback http://",
-                ));
-            }
+            validate_redirect_uri(uri)?;
         }
 
-        let client_id = match req.client_id {
-            Some(id) if (8..=128).contains(&id.len()) => id,
-            Some(_) => {
-                return Err(OAuthError::InvalidRequest(
-                    "client_id length must be between 8 and 128",
-                ));
-            }
-            None => format!("cli_{}", generate_opaque_token()),
-        };
-
-        let (client_secret, secret_hash) = if req.confidential {
-            let secret = generate_opaque_token();
-            let hash = sha256_bytes(secret.as_bytes()).to_vec();
-            (Some(secret), Some(hash))
-        } else {
-            (None, None)
-        };
+        let client_id = format!("cli_{}", generate_opaque_token());
+        let client_secret = generate_opaque_token();
+        let secret_hash = sha256_bytes(client_secret.as_bytes());
 
         let principal_id = req.principal_id.unwrap_or_else(Uuid::new_v4);
         let placeholder_api_key_hash = sha256_bytes(generate_opaque_token().as_bytes());
@@ -260,7 +305,7 @@ impl OAuthStore {
             "#,
         )
         .bind(&client_id)
-        .bind(secret_hash.as_deref())
+        .bind(secret_hash.as_slice())
         .bind(&req.redirect_uris)
         .bind(principal_id)
         .bind(req.role.as_str())
@@ -279,6 +324,26 @@ impl OAuthStore {
     }
 
     pub async fn authorize(&self, req: AuthorizeRequest) -> Result<AuthorizeResponse, OAuthError> {
+        if req.client_id.trim().is_empty() {
+            return Err(OAuthError::InvalidClient("client_id required"));
+        }
+
+        let row = sqlx::query(
+            "SELECT client_secret_hash, redirect_uris, principal_id FROM oauth_clients WHERE client_id = $1",
+        )
+        .bind(&req.client_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Err(OAuthError::InvalidClient("unknown client_id"));
+        };
+        let expected_secret_hash: Option<Vec<u8>> = row.try_get("client_secret_hash")?;
+        verify_client_secret(
+            expected_secret_hash.as_deref(),
+            req.client_secret.as_deref(),
+        )?;
+
         if req.response_type != "code" {
             return Err(OAuthError::InvalidRequest("response_type must be 'code'"));
         }
@@ -293,16 +358,6 @@ impl OAuthStore {
             ));
         }
 
-        let row = sqlx::query(
-            "SELECT redirect_uris, principal_id FROM oauth_clients WHERE client_id = $1",
-        )
-        .bind(&req.client_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(row) = row else {
-            return Err(OAuthError::InvalidClient("unknown client_id"));
-        };
         let redirect_uris: Vec<String> = row.try_get("redirect_uris")?;
         if !redirect_uris.iter().any(|u| u == &req.redirect_uri) {
             return Err(OAuthError::InvalidRequest("redirect_uri is not registered"));
@@ -348,6 +403,9 @@ impl OAuthStore {
         if req.grant_type != "authorization_code" {
             return Err(OAuthError::UnsupportedGrantType);
         }
+        if req.client_id.trim().is_empty() {
+            return Err(OAuthError::InvalidClient("client_id required"));
+        }
 
         let code_hash = sha256_bytes(req.code.as_bytes());
         let now = OffsetDateTime::now_utc();
@@ -363,16 +421,10 @@ impl OAuthStore {
             return Err(OAuthError::InvalidClient("unknown client_id"));
         };
         let expected_secret_hash: Option<Vec<u8>> = client_row.try_get("client_secret_hash")?;
-        if let Some(expected_hash) = expected_secret_hash {
-            let provided = req
-                .client_secret
-                .as_deref()
-                .ok_or(OAuthError::InvalidClient("client_secret required"))?;
-            let provided_hash = sha256_bytes(provided.as_bytes());
-            if !constant_time_eq(&expected_hash, &provided_hash) {
-                return Err(OAuthError::InvalidClient("invalid client_secret"));
-            }
-        }
+        verify_client_secret(
+            expected_secret_hash.as_deref(),
+            req.client_secret.as_deref(),
+        )?;
         let client_role_str: String = client_row.try_get("role")?;
         let role = PrincipalRole::parse(&client_role_str)
             .map_err(|_| OAuthError::InvalidClient("invalid principal role"))?;
@@ -510,5 +562,35 @@ mod tests {
             expected
         ));
         assert!(!verify_pkce_s256("too_short", expected));
+    }
+
+    #[test]
+    fn redirect_uri_allows_https_and_exact_loopback_http_only() {
+        for valid in [
+            "https://client.example.com/cb",
+            "http://localhost/cb",
+            "http://localhost:8080/cb",
+            "http://127.0.0.1:9000/cb",
+            "http://[::1]:9000/cb",
+        ] {
+            assert!(
+                validate_redirect_uri(valid).is_ok(),
+                "expected valid redirect_uri: {valid}"
+            );
+        }
+        for invalid in [
+            "http://localhost.evil.example/cb",
+            "http://127.0.0.1.evil.example/cb",
+            "http://example.com/cb",
+            "javascript:alert(1)",
+            "https://user:pass@client.example.com/cb",
+            "https://client.example.com/cb#fragment",
+            "http://0.0.0.0/cb",
+        ] {
+            assert!(
+                validate_redirect_uri(invalid).is_err(),
+                "expected invalid redirect_uri to fail: {invalid}"
+            );
+        }
     }
 }

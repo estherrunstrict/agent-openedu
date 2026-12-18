@@ -29,15 +29,15 @@ use super::a2a_tasks::{A2aTaskStore, PushConfigView, TaskRecord, TaskStoreError}
 use super::oauth::AuthenticatedPrincipal;
 
 const EXTRA_FORBIDDEN_KEYS: [&str; 9] = [
-    "min_floor_won",
-    "max_budget_won",
+    "minfloorwon",
+    "maxbudgetwon",
     "phone",
-    "phone_number",
+    "phonenumber",
     "mobile",
     "email",
-    "kakao_id",
+    "kakaoid",
     "kakao",
-    "resident_id",
+    "residentid",
 ];
 
 const UUID_ENVELOPE_KEYS: [&str; 6] = [
@@ -50,14 +50,14 @@ const UUID_ENVELOPE_KEYS: [&str; 6] = [
 ];
 
 const HUMAN_ONLY_FORBIDDEN_KEYS: [&str; 8] = [
-    "card_number",
+    "cardnumber",
     "cvv",
     "cvc",
-    "resident_registration_number",
+    "residentregistrationnumber",
     "rrn",
-    "human_consent",
-    "approve_consent",
-    "identity_document",
+    "humanconsent",
+    "approveconsent",
+    "identitydocument",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -328,17 +328,28 @@ impl A2aEngine {
         {
             let token = ParticipantToken::parse(raw_token)
                 .ok_or_else(|| AgentError::BadRequest("invalid participant_token".to_owned()))?;
-            if self
+            match self
                 .rooms
                 .decline(RoomId(room_id), record.side, &token)
                 .await
-                .is_ok()
             {
-                declined_room = true;
-                let _ = self
-                    .tasks
-                    .sync_room_tasks_and_notify(room_id, TaskState::Rejected, Vec::new(), |_| None)
-                    .await;
+                Ok(_) => {
+                    declined_room = true;
+                    let _ = self
+                        .tasks
+                        .sync_room_tasks_and_notify(
+                            room_id,
+                            TaskState::Rejected,
+                            Vec::new(),
+                            |_| None,
+                        )
+                        .await;
+                }
+                Err(RoomError::UnknownToken) => {
+                    return Err(AgentError::from(RoomError::UnknownToken));
+                }
+                Err(RoomError::Closed(_) | RoomError::Expired) => {}
+                Err(err) => return Err(AgentError::from(err)),
             }
         }
 
@@ -508,12 +519,18 @@ impl A2aEngine {
         let agent_card_url = obj.get("agent_card_url").and_then(Value::as_str);
         validate_agent_card_url(agent_card_url)?;
 
-        let verification_badge = match obj.get("verification_badge").and_then(Value::as_str) {
-            Some("verified") => VerificationBadge::Verified,
-            Some("self_declared") | None => VerificationBadge::SelfDeclared,
+        let verification_badge = match obj.get("verification_badge") {
+            None | Some(Value::Null) => VerificationBadge::SelfDeclared,
+            Some(Value::String(s)) if s == "self_declared" => VerificationBadge::SelfDeclared,
+            Some(Value::String(s)) if s == "verified" => {
+                return Err(AgentError::BadRequest(
+                    "verification_badge cannot be self-declared as verified; enclave verification is required"
+                        .to_owned(),
+                ));
+            }
             Some(other) => {
                 return Err(AgentError::BadRequest(format!(
-                    "invalid verification_badge: {other}"
+                    "invalid verification_badge: {other}; only 'self_declared' is permitted on publish_tutor_card"
                 )));
             }
         };
@@ -578,6 +595,12 @@ impl A2aEngine {
         principal: &AuthenticatedPrincipal,
         args: Value,
     ) -> Result<SkillExecution, AgentError> {
+        if principal.role != PrincipalRole::Seeker {
+            return Err(AgentError::Forbidden(
+                "only seeker principals can open a match room".to_owned(),
+            ));
+        }
+
         #[derive(Deserialize)]
         struct OpenArgs {
             #[serde(default)]
@@ -1507,12 +1530,19 @@ pub fn extract_skill_from_message_params(params: &Value) -> Result<(String, Valu
     ))
 }
 
+fn normalize_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn reject_human_only_fields(value: &Value) -> Result<(), AgentError> {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
-                if HUMAN_ONLY_FORBIDDEN_KEYS.contains(&lower.as_str()) {
+                let normalized = normalize_key(k);
+                if HUMAN_ONLY_FORBIDDEN_KEYS.contains(&normalized.as_str()) {
                     return Err(AgentError::BadRequest(format!(
                         "field '{k}' is forbidden on agent endpoints (human-only auth and consent required)"
                     )));
@@ -1540,7 +1570,8 @@ fn scan_value_skipping_uuid_fields(value: &Value, path: &str) -> Result<(), Agen
         Value::Object(map) => {
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
-                if EXTRA_FORBIDDEN_KEYS.contains(&lower.as_str()) {
+                let normalized = normalize_key(k);
+                if EXTRA_FORBIDDEN_KEYS.contains(&normalized.as_str()) {
                     return Err(AgentError::BadRequest(format!(
                         "forbidden PII or private rate key rejected: {k}"
                     )));
@@ -1578,15 +1609,23 @@ fn scan_value_skipping_uuid_fields(value: &Value, path: &str) -> Result<(), Agen
 }
 
 fn contains_contact_pii(text: &str) -> bool {
-    if let Some((local, domain)) = text.split_once('@')
-        && !local.is_empty()
-        && !local.chars().any(char::is_whitespace)
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !domain.chars().any(char::is_whitespace)
-    {
-        return true;
+    for raw_token in text.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\'' | '.'
+            )
+        });
+        if let Some((local, domain)) = token.split_once('@')
+            && !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && domain.contains('.')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+        {
+            return true;
+        }
     }
 
     let digits: String = text.chars().filter(char::is_ascii_digit).collect();
@@ -1629,5 +1668,19 @@ mod tests {
             "card": { "open_edu_affiliated": true }
         });
         assert!(scan_publish_tutor_args(&clean_with_010_uuid).is_ok());
+
+        let with_sentence_email = json!({
+            "bio": "Email me at tutor@example.com for trial details.",
+            "card": {}
+        });
+        assert!(scan_publish_tutor_args(&with_sentence_email).is_err());
+
+        for camel in ["cardNumber", "humanConsent", "residentRegistrationNumber"] {
+            let payload = json!({ camel: "value" });
+            assert!(
+                reject_human_only_fields(&payload).is_err(),
+                "expected camelCase human-only key {camel} to be rejected"
+            );
+        }
     }
 }

@@ -81,7 +81,7 @@ impl McpAdapter {
                             "card": { "type": "object" },
                             "card_mode": { "type": "string", "enum": ["hosted", "federated_a2a"] },
                             "agent_card_url": { "type": "string" },
-                            "verification_badge": { "type": "string", "enum": ["self_declared", "verified"] }
+                            "verification_badge": { "type": "string", "enum": ["self_declared"] }
                         }
                     }
                 },

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper::{Method, Request, Uri, header};
@@ -160,18 +160,41 @@ pub fn validate_push_url(
     if raw_host.is_empty() {
         return Err(PushError::InvalidUrl("empty host"));
     }
-    let host_unbracketed = raw_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw_host);
+    let is_bracketed = raw_host.starts_with('[') && raw_host.ends_with(']');
+    let host_unbracketed = if is_bracketed {
+        &raw_host[1..raw_host.len() - 1]
+    } else {
+        raw_host
+    };
     let port = authority
         .port_u16()
         .unwrap_or(if scheme == "https" { 443 } else { 80 });
 
-    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+    let normalized_host = if is_bracketed {
+        let ip: IpAddr = host_unbracketed
+            .parse()
+            .map_err(|_| PushError::InvalidUrl("invalid bracketed IP literal"))?;
         validate_ip(ip, allow_loopback_for_tests)?;
+        host_unbracketed.to_owned()
+    } else if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        validate_ip(ip, allow_loopback_for_tests)?;
+        host_unbracketed.to_owned()
     } else {
-        let lower = host_unbracketed.to_ascii_lowercase();
+        let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() {
+            return Err(PushError::InvalidUrl("empty host"));
+        }
+        if let Ok(ip) = lower.parse::<IpAddr>() {
+            validate_ip(ip, allow_loopback_for_tests)?;
+            return Err(PushError::SsrfBlocked(
+                "trailing-dot IP literal is forbidden",
+            ));
+        }
+        if is_obfuscated_numeric_host(&lower) {
+            return Err(PushError::SsrfBlocked(
+                "non-canonical numeric IPv4 host is forbidden",
+            ));
+        }
         let is_loopback_name = lower == "localhost" || lower.ends_with(".localhost");
         if is_loopback_name {
             if !allow_loopback_for_tests {
@@ -185,7 +208,8 @@ pub fn validate_push_url(
                 "private internal hostname is forbidden",
             ));
         }
-    }
+        lower
+    };
 
     let path_and_query = uri
         .path_and_query()
@@ -195,11 +219,37 @@ pub fn validate_push_url(
     Ok(ValidatedPushTarget {
         url: trimmed.to_owned(),
         scheme: scheme.to_owned(),
-        host: host_unbracketed.to_owned(),
+        host: normalized_host,
         port,
         path_and_query,
         authority: authority.as_str().to_owned(),
     })
+}
+
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_obfuscated_numeric_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() || labels.iter().any(|l| l.is_empty()) {
+        return true;
+    }
+    if labels.len() <= 4 && labels.iter().all(|l| is_numeric_ipv4_label(l)) {
+        return true;
+    }
+    labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub fn validate_ip(ip: IpAddr, allow_loopback_for_tests: bool) -> Result<(), PushError> {
@@ -216,19 +266,31 @@ fn validate_ipv4(ip: Ipv4Addr, allow_loopback_for_tests: bool) -> Result<(), Pus
         }
         return Err(PushError::SsrfBlocked("loopback IPv4 is forbidden"));
     }
-    let octets = ip.octets();
-    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
-    let is_reserved = octets[0] >= 240;
-    if ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
+    let o = ip.octets();
+    let is_this_network = o[0] == 0;
+    let is_private_10 = o[0] == 10;
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_link_local = o[0] == 169 && o[1] == 254;
+    let is_private_172 = o[0] == 172 && (16..=31).contains(&o[1]);
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+    let is_test_net_1 = o[0] == 192 && o[1] == 0 && o[2] == 2;
+    let is_private_192 = o[0] == 192 && o[1] == 168;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_test_net_2 = o[0] == 198 && o[1] == 51 && o[2] == 100;
+    let is_test_net_3 = o[0] == 203 && o[1] == 0 && o[2] == 113;
+    let is_multicast_or_reserved = o[0] >= 224;
+    if is_this_network
+        || is_private_10
         || is_cgnat
+        || is_link_local
+        || is_private_172
+        || is_ietf_protocol
+        || is_test_net_1
+        || is_private_192
         || is_benchmark
-        || is_reserved
+        || is_test_net_2
+        || is_test_net_3
+        || is_multicast_or_reserved
     {
         return Err(PushError::SsrfBlocked(
             "private, link-local, or reserved IPv4 is forbidden",
@@ -238,21 +300,48 @@ fn validate_ipv4(ip: Ipv4Addr, allow_loopback_for_tests: bool) -> Result<(), Pus
 }
 
 fn validate_ipv6(ip: Ipv6Addr, allow_loopback_for_tests: bool) -> Result<(), PushError> {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return validate_ipv4(mapped, allow_loopback_for_tests);
-    }
     if ip.is_loopback() {
         if allow_loopback_for_tests {
             return Ok(());
         }
         return Err(PushError::SsrfBlocked("loopback IPv6 is forbidden"));
     }
-    let segments = ip.segments();
-    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
-    if ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local {
+
+    let s = ip.segments();
+    let is_ipv4_compat_or_unspecified = s[0..6] == [0, 0, 0, 0, 0, 0];
+    let is_ipv4_mapped = s[0..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff;
+    let is_ipv4_translated = s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0;
+    let is_nat64_well_known = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0];
+    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+    let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+    let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+    let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
+    let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+    let is_6to4 = s[0] == 0x2002;
+    let is_unique_local = (s[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+    let is_multicast = (s[0] & 0xff00) == 0xff00;
+    let is_global_unicast = (s[0] & 0xe000) == 0x2000;
+
+    if is_ipv4_compat_or_unspecified
+        || is_ipv4_mapped
+        || is_ipv4_translated
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_discard
+        || is_teredo
+        || is_benchmarking
+        || is_documentation
+        || is_6to4
+        || is_unique_local
+        || is_link_local
+        || is_site_local
+        || is_multicast
+        || !is_global_unicast
+    {
         return Err(PushError::SsrfBlocked(
-            "private, link-local, or reserved IPv6 is forbidden",
+            "non-global, tunneling, or reserved IPv6 is forbidden",
         ));
     }
     Ok(())
@@ -357,6 +446,14 @@ impl PushDispatcher {
                 .await
             {
                 Ok(()) => return Ok(()),
+                Err(err @ PushError::SsrfBlocked(_)) => {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        task_id = %payload.task_id,
+                        "push webhook blocked by SSRF guard; aborting retries"
+                    );
+                    return Err(err);
+                }
                 Err(err) => {
                     tracing::warn!(
                         attempt = attempt + 1,
@@ -425,7 +522,7 @@ impl PushDispatcher {
             .map_err(|_| PushError::DeliveryFailed("request send failed".to_owned()))?;
 
         let status = resp.status();
-        let _ = resp.into_body().collect().await;
+        drop(resp.into_body());
         if status.is_success() {
             Ok(())
         } else {
@@ -449,11 +546,28 @@ mod tests {
             "http://10.0.0.1/hook",
             "http://172.16.0.1/hook",
             "http://192.168.1.1/hook",
+            "http://192.0.0.1/hook",
+            "http://0.0.0.0/hook",
+            "http://0.0.0.1/",
             "http://[::1]:8080/hook",
+            "http://[::127.0.0.1]/",
             "http://[::ffff:127.0.0.1]/hook",
             "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:127.0.0.1]/hook",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::10.0.0.1]/",
+            "http://[fec0::1]/hook",
+            "http://[2002:7f00:0001::1]/hook",
+            "http://[100::1]/hook",
+            "http://[2001:db8::1]/hook",
             "http://localhost:8080/hook",
-            "http://0.0.0.0/hook",
+            "http://localhost.:5432/",
+            "http://sub.localhost.:5432/",
+            "http://metadata.google.internal./latest/meta-data/",
+            "http://127.1:5432/",
+            "http://2130706433:5432/",
+            "http://0x7f000001:5432/",
+            "http://0177.0.0.1:5432/",
             "file:///etc/passwd",
             "ftp://example.com/hook",
         ];
@@ -464,6 +578,8 @@ mod tests {
             );
         }
         assert!(validate_push_url("https://tutor.example.com/a2a/webhook", false).is_ok());
+        assert!(validate_push_url("https://93.184.216.34/a2a/webhook", false).is_ok());
+        assert!(validate_push_url("https://[2606:4700:4700::1111]/a2a/webhook", false).is_ok());
     }
 
     #[test]
@@ -472,6 +588,12 @@ mod tests {
         assert!(validate_push_url("http://[::1]:9999/hook", true).is_ok());
         assert!(validate_push_url("http://169.254.169.254/latest/meta-data/", true).is_err());
         assert!(validate_push_url("http://10.0.0.1/hook", true).is_err());
+        assert!(validate_push_url("http://[64:ff9b::169.254.169.254]/", true).is_err());
+        assert!(validate_push_url("http://[::127.0.0.1]/", true).is_err());
+        assert!(validate_push_url("http://0.0.0.1/", true).is_err());
+        assert!(validate_push_url("http://127.1:5432/", true).is_err());
+        assert!(validate_push_url("http://2130706433:5432/", true).is_err());
+        assert!(validate_push_url("http://0x7f000001:5432/", true).is_err());
     }
 
     #[test]
