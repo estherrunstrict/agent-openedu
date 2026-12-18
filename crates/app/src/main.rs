@@ -30,6 +30,8 @@ enum Command {
     Migrate,
     /// Evaluate a seeker-tutor pair fixture or project a public tutor card.
     Engine(cli::engine::EngineArgs),
+    /// Drive, benchmark, or generate dev keys for the verification enclave.
+    Enclave(cli::enclave::EnclaveArgs),
     /// Run performance benchmarks.
     Bench {
         #[command(subcommand)]
@@ -42,6 +44,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Engine(args) => return cli::engine::run(&args),
+        Command::Enclave(args) => return report_result(cli::enclave::run(args).await),
         Command::Bench { target } => return cli::bench::run(&target),
         Command::Serve { host, port } => {
             let config = match Config::from_env() {

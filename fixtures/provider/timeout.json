@@ -1,0 +1,10 @@
+{
+  "name": "인증시간초과(가상)",
+  "approval": "never",
+  "checks": {
+    "identity_flagged": false,
+    "business_registration_flagged": false,
+    "personal_tutor_registration_flagged": false
+  },
+  "open_edu_staff": false
+}

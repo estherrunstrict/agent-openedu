@@ -1,0 +1,10 @@
+{
+  "name": "미등록강사(가상)",
+  "approval": "approve",
+  "checks": {
+    "identity_flagged": false,
+    "business_registration_flagged": true,
+    "personal_tutor_registration_flagged": true
+  },
+  "open_edu_staff": false
+}

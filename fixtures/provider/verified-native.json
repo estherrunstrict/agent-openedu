@@ -1,0 +1,10 @@
+{
+  "name": "네이티브강사(가상)",
+  "approval": "approve",
+  "checks": {
+    "identity_flagged": false,
+    "business_registration_flagged": false,
+    "personal_tutor_registration_flagged": false
+  },
+  "open_edu_staff": false
+}
