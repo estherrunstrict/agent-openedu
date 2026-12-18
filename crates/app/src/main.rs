@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use app::cli;
 use app::config::Config;
+use app::http::HttpHardening;
+use app::http::limit::RateLimiter;
 use app::http::pay::PayState;
 use app::payments;
 use app::payments::gateway::PaymentGateway;
@@ -48,6 +50,10 @@ enum Command {
     Room(cli::room::RoomArgs),
     /// Inspect trial-deposit payments, run refund sweeps, and retry failed refunds.
     Refunds(cli::refunds::RefundsArgs),
+    /// Print funnel conversion and refund completion stats from room_events and payments.
+    Stats(cli::stats::StatsArgs),
+    /// Bulk-seed synthetic rooms and funnel events for local testing and benchmarks.
+    Seed(cli::seed::SeedArgs),
     /// Run performance benchmarks.
     Bench {
         #[command(subcommand)]
@@ -84,6 +90,8 @@ async fn main() -> ExitCode {
                 Command::Directory { command } => run_directory(&config, command).await,
                 Command::Room(args) => cli::room::run(&config, args).await,
                 Command::Refunds(args) => cli::refunds::run(&config, args).await,
+                Command::Stats(args) => cli::stats::run(&config, args).await,
+                Command::Seed(args) => cli::seed::run(&config, args).await,
                 Command::Bench {
                     target: cli::bench::BenchTarget::Room { rooms },
                 } => cli::room::bench(&config, rooms).await,
@@ -118,6 +126,9 @@ fn pool(config: &Config) -> Result<PgPool, sqlx::Error> {
 }
 
 async fn serve(config: &Config, host: IpAddr, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    if config.toss.is_some() {
+        return Err("PAYMENT_GATEWAY=toss requires live Toss gateway support (A10)".into());
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -138,9 +149,10 @@ async fn serve(config: &Config, host: IpAddr, port: u16) -> Result<(), Box<dyn s
         shutdown_rx,
     ));
     let pool_for_close = pool.clone();
-    let public_origin = match std::env::var("PUBLIC_ORIGIN") {
-        Ok(val) if !val.trim().is_empty() => config.public_origin.clone(),
-        _ => format!("http://{host}:{port}"),
+    let public_origin = if config.public_origin_explicit {
+        config.public_origin.clone()
+    } else {
+        format!("http://{host}:{port}")
     };
     let enclave: Option<Arc<dyn app::enclave::EnclaveClient>> = match config.enclave.as_ref() {
         Some(enclave_cfg) => {
@@ -150,30 +162,39 @@ async fn serve(config: &Config, host: IpAddr, port: u16) -> Result<(), Box<dyn s
         None => None,
     };
     let agent_config = app::agent::AgentConfig {
-        public_origin,
+        public_origin: public_origin.clone(),
         enclave_origin: config.enclave_origin.clone(),
         allow_loopback_push_for_tests: config.allow_loopback_push_for_tests,
     };
+    let hardening = HttpHardening {
+        trusted_proxies: config.trusted_proxies.clone(),
+        rate_limiter: Arc::new(RateLimiter::new(config.enclave_daily_cap)),
+        public_origin: Some(public_origin),
+    };
 
-    let app = app::http::router_full(
+    let app = app::http::router_with_hardening(
         pool.clone(),
         agent_config,
         enclave,
-        PayState {
+        Some(PayState {
             pool,
             gateway,
             trial_deposit_won: config.trial_deposit_won,
-        },
+        }),
+        hardening,
     );
     let addr = SocketAddr::from((host, port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await?;
     if let Err(err) = sweep_handle.await {
         tracing::error!(error = %err, "sweep task join failed");
     }
@@ -273,7 +294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_refunds_and_bench_pay_subcommands() {
+    fn parses_refunds_stats_seed_and_bench_pay_subcommands() {
         assert!(Cli::try_parse_from(["tutor-agent", "refunds", "list", "--failed"]).is_ok());
         assert!(Cli::try_parse_from(["tutor-agent", "refunds", "sweep"]).is_ok());
         assert!(
@@ -286,5 +307,8 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["tutor-agent", "bench", "pay", "--webhooks", "500"]).is_ok());
+        assert!(Cli::try_parse_from(["tutor-agent", "stats"]).is_ok());
+        assert!(Cli::try_parse_from(["tutor-agent", "stats", "--since", "2026-12-18"]).is_ok());
+        assert!(Cli::try_parse_from(["tutor-agent", "seed", "100"]).is_ok());
     }
 }
