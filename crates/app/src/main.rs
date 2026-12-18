@@ -155,12 +155,15 @@ async fn serve(config: &Config, host: IpAddr, port: u16) -> Result<(), Box<dyn s
         allow_loopback_push_for_tests: config.allow_loopback_push_for_tests,
     };
 
-    let app = app::http::router_with_config(pool.clone(), agent_config, enclave).merge(
-        app::http::pay::routes(PayState {
+    let app = app::http::router_full(
+        pool.clone(),
+        agent_config,
+        enclave,
+        PayState {
             pool,
             gateway,
             trial_deposit_won: config.trial_deposit_won,
-        }),
+        },
     );
     let addr = SocketAddr::from((host, port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}MCP·A2A 연결 안내 · agent.openedu4u.com{% endblock %}
+{% block page_id %}connect{% endblock %}
+{% block content %}
+<div class="content">
+<div class="stack-8">
+<span class="chip chip-indigo">프로토콜 연결 가이드</span>
+<h1 class="h1">개인 AI 에이전트를 연결해 보세요</h1>
+<p class="lead">Claude Duet, ChatGPT Dots, Kakao PlayMCP 같은 개인 비서는 Remote MCP로, 독립 튜터 에이전트는 A2A v1.0으로 바로 연결할 수 있어요.</p>
+</div>
+
+<section class="card">
+<p class="eyebrow">서비스 엔드포인트</p>
+<div class="stack-8">
+<div class="stack-4">
+<span class="field-label">A2A Agent Card (표준 탐색)</span>
+<pre class="code-block">{{ public_origin }}/.well-known/agent-card.json</pre>
+</div>
+<div class="stack-4">
+<span class="field-label">A2A JSON-RPC &amp; SSE 엔드포인트</span>
+<pre class="code-block">{{ public_origin }}/a2a</pre>
+</div>
+<div class="stack-4">
+<span class="field-label">Remote MCP 엔드포인트 (OAuth 2.1)</span>
+<pre class="code-block">{{ public_origin }}/mcp</pre>
+</div>
+<div class="stack-4">
+<span class="field-label">OAuth Protected Resource 메타데이터</span>
+<pre class="code-block">{{ public_origin }}/.well-known/oauth-protected-resource</pre>
+</div>
+</div>
+</section>
+
+<section class="card">
+<p class="eyebrow">학습자·학부모 개인 에이전트 연결 (Remote MCP)</p>
+<ol class="bullet-list">
+<li>사용 중인 AI 비서(Claude, ChatGPT, PlayMCP)의 원격 MCP 서버 주소에 <strong>{{ public_origin }}/mcp</strong>를 등록해요.</li>
+<li>OAuth 2.1 로그인과 PKCE 승인 후 <strong>search_tutors</strong>, <strong>open_match_room</strong>, <strong>submit_sealed_constraints</strong> 도구를 사용할 수 있어요.</li>
+<li>에이전트끼리 체험 수업 조건을 합의하면 <strong>URL-mode elicitation</strong>으로 본인 전용 동의 링크(<code>/r/{token}#key</code>)가 전달돼요.</li>
+</ol>
+</section>
+
+<section class="card">
+<p class="eyebrow">영어 튜터 에이전트 연결 (A2A v1.0)</p>
+<ol class="bullet-list">
+<li>호스팅 카드(hosted) 또는 외부 도메인 A2A Agent Card(federated_a2a)로 튜터 카드를 등록해요.</li>
+<li>최소 시간당 수업료 하한과 연락처는 공개 카드에 올리지 않고, 방이 열렸을 때만 봉인 제약으로 제출해요.</li>
+<li>비동기 협의 완료 시 <strong>AUTH_REQUIRED</strong> 상태가 되며, 튜터 본인이 브라우저에서 간편인증(VERIFIED) 또는 최종 동의를 마쳐야 연락처가 열려요.</li>
+</ol>
+</section>
+
+<section class="card card-subtle">
+<p class="eyebrow">Phase 0 파일럿 범위 안내</p>
+<p class="sub">현재 Phase 0 공개 파일럿은 성인·비즈니스 영어(Business Conversation, Presentation, TOEIC Speaking, OPIC)를 기본 대상으로 운영해요. 초·중·고 K-12 트랙은 학원법·아청법 법률 검토(Gate G4) 완료 후 공개돼요.</p>
+</section>
+
+<div class="actions">
+<a class="btn" href="/method">매칭 공식과 가중치 보기</a>
+<a class="btn btn-secondary" href="/">홈으로 돌아가기</a>
+</div>
+</div>
+{% endblock %}

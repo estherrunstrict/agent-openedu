@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>{% block title %}agent.openedu4u.com{% endblock %}</title>
+<link rel="stylesheet" href="/static/room.css">
+<script src="/static/room.js" defer></script>
+</head>
+<body data-page="{% block page_id %}home{% endblock %}" data-token="{% block token %}{% endblock %}" data-status="{% block room_status %}{% endblock %}" data-flagged="{% block flagged %}false{% endblock %}" data-return-error="{% block return_error %}false{% endblock %}">
+<div class="app">
+<header class="top">
+<a class="brand" href="/">agent.<span class="brand-accent">openedu4u.com</span></a>
+<nav class="top-nav" aria-label="주요 메뉴">
+<a href="/connect">연결 안내</a>
+<a href="/method">매칭 공식</a>
+</nav>
+</header>
+<main>
+{% block content %}{% endblock %}
+</main>
+<footer class="footer">
+<div class="footer-links">
+<a href="/">소개</a>
+<a href="/connect">MCP·A2A 연결</a>
+<a href="/method">매칭 공식 공개</a>
+<a href="/.well-known/agent-card.json">Agent Card</a>
+<a href="/llms.txt">llms.txt</a>
+</div>
+<p class="footer-note">오픈에듀 블라인드 매칭 허브 · 정확한 예산 상한, 튜터 최소 수업료, 승인 전 연락처는 서버에 평문 저장되지 않아요.</p>
+</footer>
+</div>
+</body>
+</html>

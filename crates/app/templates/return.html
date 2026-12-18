@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}간편인증 결과 반영 · agent.openedu4u.com{% endblock %}
+{% block page_id %}return{% endblock %}
+{% block token %}{{ token }}{% endblock %}
+{% block return_error %}{{ is_error }}{% endblock %}
+{% block content %}
+<div class="content">
+{% if is_error %}
+<div class="stack-8">
+<span class="chip chip-amber">인증 중단 안내</span>
+<h1 class="h1">{{ error_title }}</h1>
+<p class="lead">{{ error_body }}</p>
+</div>
+<div class="actions">
+<a class="btn" href="/r/{{ token }}/consent">동의 화면으로 돌아가기</a>
+</div>
+{% else %}
+<section class="card" data-return-loading>
+<div class="row">
+<span class="status-dot" aria-hidden="true"></span>
+<span class="h2">검증 결과를 안전하게 반영하고 있어요</span>
+</div>
+<p class="sub">Enclave가 서명한 검증 토큰을 확인하고 있어요. 잠시만 기다려 주세요.</p>
+</section>
+
+<section class="card card-amber" data-return-no-key hidden>
+<span class="chip chip-amber">방 키 복구 필요</span>
+<h1 class="h1">원래 매칭 링크를 다시 열어 주세요</h1>
+<p class="lead">앱 전환 과정에서 이 탭의 임시 방 키(sessionStorage)가 초기화되었어요. 보안을 위해 서버는 방 키를 보관하지 않아요.</p>
+<p class="sub">AI 에이전트가 안내한 원래 링크(<code>/r/...#key</code>)를 다시 열면 간편인증 단계를 안전하게 이어서 진행할 수 있어요.</p>
+<div class="actions">
+<a class="btn btn-secondary" href="/">홈으로 이동</a>
+</div>
+</section>
+
+<section class="card" data-return-error hidden>
+<span class="chip chip-danger">반영 오류</span>
+<h1 class="h1">검증 결과를 반영하지 못했어요</h1>
+<p class="lead" data-return-error-body>잠시 후 다시 시도해 주세요.</p>
+<div class="actions">
+<a class="btn" href="/r/{{ token }}/consent">동의 화면으로 돌아가기</a>
+</div>
+</section>
+{% endif %}
+</div>
+{% endblock %}

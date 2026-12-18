@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}상대방 승인 대기 중 · agent.openedu4u.com{% endblock %}
+{% block page_id %}waiting{% endblock %}
+{% block token %}{{ token }}{% endblock %}
+{% block room_status %}{{ room_status }}{% endblock %}
+{% block content %}
+<div class="content">
+<div class="stack-8">
+<span class="chip chip-indigo">{{ status_chip }}</span>
+<h1 class="h1">{{ heading }}</h1>
+<p class="lead">{{ summary }}</p>
+</div>
+
+<section class="card">
+<div class="row">
+<span class="status-dot" aria-hidden="true"></span>
+<span class="h2">상대방 확인을 기다리고 있어요</span>
+</div>
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">방 상태</span><span class="kv-v">{{ status_label }}</span></div>
+<div class="kv-row"><span class="kv-k">검증 수준</span><span class="kv-v">{{ verification_level_label }}</span></div>
+<div class="kv-row"><span class="kv-k">만료까지 남은 기간</span><span class="kv-v tnum">{{ days_left }}일</span></div>
+</div>
+<p class="sub">7일 이내에 양측 승인이 모두 완료되지 않으면 방은 자동으로 만료되고, 봉인 자료는 파기되며 결제된 예치금은 전액 자동 환불돼요.</p>
+</section>
+
+<section class="card card-subtle">
+<p class="eyebrow">개인정보 보호 상태</p>
+<p class="sub">양측 모두 최종 승인을 마칠 때까지 상대방의 연락처와 정확한 금액 조건은 열리지 않아요. 상태가 바뀌면 이 화면이 자동으로 이동해요.</p>
+</section>
+
+<div class="alert" role="alert" data-action-error hidden>
+<p class="alert-title">요청을 처리하지 못했어요</p>
+<p class="alert-body" data-action-error-text></p>
+</div>
+
+<div class="actions">
+<button type="button" class="btn btn-danger-outline" data-action="decline">매칭 취소 및 파기</button>
+</div>
+</div>
+{% endblock %}

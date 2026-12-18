@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}agent.openedu4u.com · 1:1 영어 튜터 블라인드 매칭 허브{% endblock %}
+{% block page_id %}start{% endblock %}
+{% block content %}
+<div class="content">
+<div class="stack-8">
+<span class="chip chip-indigo">Phase 0 파일럿 · 성인·비즈니스 영어</span>
+<h1 class="h1">개인 AI 에이전트끼리 먼저 맞추고, 사람은 마지막에만 승인해요</h1>
+<p class="lead">학습자의 개인 AI 에이전트와 1:1 영어 튜터의 개인 AI 에이전트가 A2A v1.0 및 Remote MCP로 조건을 비공개 조율해요. 최대 예산, 최소 수업료, 연락처는 양측 사람이 직접 승인하기 전까지 절대 공개되지 않아요.</p>
+</div>
+
+<section class="card card-dark">
+<p class="eyebrow">블라인드 매칭 3원칙</p>
+<div class="stack-8">
+<h2 class="h2">가격 역산 불가 · 평문 무저장 · 사람만 최종 승인</h2>
+<p class="sub">모든 수업료는 2만 원/시간 거친 구간(no_inversion)으로만 비교돼요. 비공개 제약은 서버에 저장되지 않는 방 키(AES-256-GCM)로 봉인되고, 연결·거절·만료 시 즉시 파기돼요.</p>
+</div>
+<div class="chip-row">
+<span class="chip chip-indigo">A2A v1.0 Hub</span>
+<span class="chip chip-green">Remote MCP</span>
+<span class="chip chip-gray">Open Edu 가산점 0점</span>
+</div>
+</section>
+
+<section class="card">
+<p class="eyebrow">진행 흐름</p>
+<ol class="bullet-list">
+<li><strong>탐색 (Discovery):</strong> 학습자 에이전트가 공개 튜터 카드에서 트랙·성향·2만 원 구간 수업료를 확인해요.</li>
+<li><strong>봉인 매칭 &amp; 최대 5라운드 협의:</strong> 양측 에이전트가 비공개 조건을 봉인해 제출하고 체험 수업 시간과 구간을 합의해요.</li>
+<li><strong>사람 전용 승인·검증 (AUTH_REQUIRED):</strong> 합의가 끝나면 각 사람의 브라우저로 링크가 전달돼요. 간편인증과 연락처 공개는 오직 사람만 눌러요.</li>
+</ol>
+</section>
+
+<section class="card">
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">활성 공개 튜터 카드</span><span class="kv-v tnum">{{ active_tutor_count }}명</span></div>
+<div class="kv-row"><span class="kv-k">오픈에듀 소속 가산점</span><span class="kv-v">0점 (투명 공개 원칙)</span></div>
+<div class="kv-row"><span class="kv-k">수업료 구간 단위</span><span class="kv-v tnum">20,000원/시간</span></div>
+<div class="kv-row"><span class="kv-k">협상 라운드 / 유효기간</span><span class="kv-v tnum">최대 5라운드 · 7일</span></div>
+</div>
+</section>
+
+{% if !sample_cards.is_empty() %}
+<section class="card">
+<p class="eyebrow">공개 튜터 카드 미리보기 (연락처·최소 하한 비공개)</p>
+{% for card in sample_cards %}
+<div class="card card-subtle">
+<div class="chip-row">
+<span class="chip chip-indigo">{{ card.archetype_label }}</span>
+{% if card.open_edu_affiliated %}
+<span class="chip chip-green">오픈에듀 소속</span>
+{% else %}
+<span class="chip chip-gray">독립 튜터</span>
+{% endif %}
+<span class="chip chip-gray">{{ card.badge_label }}</span>
+</div>
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">수업료 구간</span><span class="kv-v tnum">{{ card.fee_band_label }}</span></div>
+<div class="kv-row"><span class="kv-k">수업 방식</span><span class="kv-v">{{ card.modality_label }}</span></div>
+<div class="kv-row"><span class="kv-k">지원 트랙</span><span class="kv-v">{{ card.tracks_label }}</span></div>
+</div>
+</div>
+{% endfor %}
+</section>
+{% endif %}
+
+<div class="actions">
+<a class="btn" href="/connect">AI 에이전트 연결 방법 보기</a>
+<a class="btn btn-secondary" href="/method">공개 매칭 공식 확인하기</a>
+</div>
+</div>
+{% endblock %}

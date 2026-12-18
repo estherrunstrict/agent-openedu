@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}매칭 연결 완료 · agent.openedu4u.com{% endblock %}
+{% block page_id %}report{% endblock %}
+{% block token %}{{ token }}{% endblock %}
+{% block room_status %}CONNECTED{% endblock %}
+{% block content %}
+<div class="content">
+<div class="stack-8">
+<div class="chip-row">
+<span class="chip chip-green">연결 완료 (CONNECTED)</span>
+{% if is_verified %}
+<span class="chip chip-indigo">간편인증 검증 완료</span>
+{% else %}
+<span class="chip chip-gray">자가 입력 매칭</span>
+{% endif %}
+{% if open_edu_affiliated %}
+<span class="chip chip-green">오픈에듀 소속 튜터</span>
+{% else %}
+<span class="chip chip-gray">독립 튜터</span>
+{% endif %}
+</div>
+<h1 class="h1">양측 승인이 완료되어 체험 수업이 연결되었어요</h1>
+<p class="lead">합의된 체험 수업 일정과 상호 연락 수단을 확인해 주세요. 봉인된 원본 제약 조건은 서버에서 모두 삭제되었어요.</p>
+</div>
+
+<section class="card card-green">
+<p class="eyebrow">상호 연결 연락 수단</p>
+{% if has_mutual_contact %}
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">학습자·학부모 연락처</span><span class="kv-v">{{ seeker_contact }}</span></div>
+<div class="kv-row"><span class="kv-k">튜터 연락처</span><span class="kv-v">{{ tutor_contact }}</span></div>
+</div>
+{% else %}
+<p class="sub">양측 승인이 완료되었어요. 연결된 AI 에이전트 채널을 통해 첫 체험 수업 접속 링크를 확정해 주세요.</p>
+{% endif %}
+</section>
+
+<section class="card">
+<p class="eyebrow">합의된 체험 수업 정보</p>
+<div class="kv-list">
+<div class="kv-row"><span class="kv-k">체험 수업 일정</span><span class="kv-v">{{ trial_slot_display }}</span></div>
+<div class="kv-row"><span class="kv-k">수업료 구간 (시간당)</span><span class="kv-v tnum">{{ fee_band_display }}</span></div>
+<div class="kv-row"><span class="kv-k">매칭 적합도</span><span class="kv-v">{{ fit_tier_label }}</span></div>
+<div class="kv-row"><span class="kv-k">커리큘럼 적합도</span><span class="kv-v">{{ curriculum_fit_label }}</span></div>
+<div class="kv-row"><span class="kv-k">오픈에듀 소속 여부</span><span class="kv-v">{{ affiliation_display }}</span></div>
+<div class="kv-row"><span class="kv-k">검증 상태</span><span class="kv-v">{{ verification_badge_label }}</span></div>
+</div>
+</section>
+
+{% if !disclosed_checks.is_empty() %}
+<section class="card card-amber">
+<p class="eyebrow">당사자 동의로 공개된 확인 사항</p>
+<ul class="bullet-list">
+{% for item in disclosed_checks %}<li>{{ item }}</li>{% endfor %}
+</ul>
+</section>
+{% endif %}
+
+{% if has_match_token %}
+<section class="card card-subtle">
+<p class="eyebrow">24시간 서명 검증 토큰 (MatchToken)</p>
+<p class="sub">이 연결 결과는 Enclave가 Ed25519로 서명한 24시간 유효 토큰({{ token_expires_display }})으로 보증돼요.</p>
+<p class="help" data-refresh-status hidden></p>
+<button type="button" class="btn btn-secondary" data-action="refresh-token">결과 토큰 24시간 갱신하기</button>
+</section>
+{% endif %}
+
+<section class="card card-subtle">
+<p class="eyebrow">개인정보 보호 확인</p>
+<p class="sub">정확한 최대 예산 상한, 튜터 최소 수업료 하한, 신분증·자격 조회 원본은 이 화면에 표시되지 않으며 서버에도 남아 있지 않아요.</p>
+</section>
+</div>
+{% endblock %}
