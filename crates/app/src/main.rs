@@ -134,7 +134,26 @@ async fn serve(config: &Config, host: IpAddr, port: u16) -> Result<(), Box<dyn s
         .try_init();
     let pool = pool(config)?;
     let pool_for_close = pool.clone();
-    let app = app::http::router(pool);
+
+    let public_origin = match std::env::var("PUBLIC_ORIGIN") {
+        Ok(val) if !val.trim().is_empty() => config.public_origin.clone(),
+        _ => format!("http://{host}:{port}"),
+    };
+    let enclave: Option<std::sync::Arc<dyn app::enclave::EnclaveClient>> =
+        match config.enclave.as_ref() {
+            Some(enclave_cfg) => {
+                let client = app::enclave::HttpEnclave::connect(enclave_cfg, config.env).await?;
+                Some(std::sync::Arc::new(client))
+            }
+            None => None,
+        };
+    let agent_config = app::agent::AgentConfig {
+        public_origin,
+        enclave_origin: config.enclave_origin.clone(),
+        allow_loopback_push_for_tests: config.allow_loopback_push_for_tests,
+    };
+
+    let app = app::http::router_with_config(pool, agent_config, enclave);
     let addr = SocketAddr::from((host, port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");

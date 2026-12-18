@@ -13,11 +13,17 @@ pub struct EnclaveConfig {
     pub attestation: AttestationPolicy,
 }
 
+pub const DEFAULT_PUBLIC_ORIGIN: &str = "http://127.0.0.1:3000";
+pub const DEFAULT_ENCLAVE_ORIGIN: &str = "http://127.0.0.1:4000";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub database_url: String,
     pub env: AppEnv,
     pub enclave: Option<EnclaveConfig>,
+    pub public_origin: String,
+    pub enclave_origin: String,
+    pub allow_loopback_push_for_tests: bool,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -89,10 +95,47 @@ impl Config {
                 url,
                 attestation: attestation.unwrap_or(AttestationPolicy::Nitro(None)),
             });
+        let public_origin = lookup("PUBLIC_ORIGIN")
+            .map(|v| v.trim().trim_end_matches('/').to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_PUBLIC_ORIGIN.to_owned());
+        let enclave_origin = lookup("ENCLAVE_ORIGIN")
+            .map(|v| v.trim().trim_end_matches('/').to_owned())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                enclave
+                    .as_ref()
+                    .map(|cfg| cfg.url.trim_end_matches('/').to_owned())
+            })
+            .unwrap_or_else(|| DEFAULT_ENCLAVE_ORIGIN.to_owned());
+        let allow_loopback_push_for_tests = match lookup("ALLOW_LOOPBACK_PUSH_FOR_TESTS")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .as_deref()
+        {
+            None | Some("0") | Some("false") => false,
+            Some("1") | Some("true") => {
+                if env == AppEnv::Production {
+                    return Err(ConfigError::ForbiddenInProduction {
+                        var: "ALLOW_LOOPBACK_PUSH_FOR_TESTS",
+                        value: "true",
+                    });
+                }
+                true
+            }
+            Some(_) => {
+                return Err(ConfigError::Invalid {
+                    var: "ALLOW_LOOPBACK_PUSH_FOR_TESTS",
+                });
+            }
+        };
         Ok(Self {
             database_url,
             env,
             enclave,
+            public_origin,
+            enclave_origin,
+            allow_loopback_push_for_tests,
         })
     }
 }

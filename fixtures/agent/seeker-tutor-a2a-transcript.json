@@ -1,0 +1,104 @@
+{
+  "schema": "agent.openedu4u.com/a2a-transcript/v1",
+  "extension": "https://agent.openedu4u.com/ext/blind-match/v1",
+  "synthetic": true,
+  "participants": {
+    "seeker_role": "seeker",
+    "tutor_role": "tutor",
+    "open_edu_affiliated": true
+  },
+  "state_progression": [
+    {
+      "step": 1,
+      "actor": "tutor",
+      "protocol": "a2a",
+      "method": "message/send",
+      "skill": "register_tutor_agent",
+      "task_state": "COMPLETED",
+      "artifact_type": "PublicTutorCard",
+      "banded_fee_range_won": [60000, 80000]
+    },
+    {
+      "step": 2,
+      "actor": "seeker",
+      "protocol": "a2a",
+      "method": "message/send",
+      "skill": "discover_tutors",
+      "task_state": "COMPLETED",
+      "artifact_type": "PublicTutorCardList",
+      "neutrality_boost": 0
+    },
+    {
+      "step": 3,
+      "actor": "seeker",
+      "protocol": "a2a",
+      "method": "message/send",
+      "skill": "open_match_room",
+      "room_status": "CREATED",
+      "task_state": "SUBMITTED"
+    },
+    {
+      "step": 4,
+      "actor": "tutor",
+      "protocol": "a2a",
+      "method": "tasks/pushNotificationConfig/set",
+      "hmac_algorithm": "HMAC-SHA256"
+    },
+    {
+      "step": 5,
+      "actor": "seeker",
+      "protocol": "a2a",
+      "method": "message/send",
+      "skill": "submit_sealed_constraints",
+      "room_status": "WAITING_FOR_COUNTERPARTY",
+      "task_state": "WORKING",
+      "push_notified": true
+    },
+    {
+      "step": 6,
+      "actor": "tutor",
+      "protocol": "a2a",
+      "method": "message/send",
+      "skill": "submit_sealed_constraints",
+      "room_status": "NEGOTIATING",
+      "task_state": "INPUT_REQUIRED",
+      "artifact_type": "MatchReport",
+      "fit_tier": "strong_fit",
+      "fee_compatibility": "strong_overlap",
+      "suggested_fee_band_won": [60000, 80000]
+    },
+    {
+      "step": 7,
+      "actor": "seeker",
+      "protocol": "a2a",
+      "method": "message/send",
+      "skill": "propose_trial_slot",
+      "round": 1,
+      "slot_index": 18,
+      "duration_minutes": 60,
+      "modality": "online",
+      "fee_band_won": [60000, 80000],
+      "room_status": "NEGOTIATING",
+      "task_state": "INPUT_REQUIRED"
+    },
+    {
+      "step": 8,
+      "actor": "tutor",
+      "protocol": "a2a",
+      "method": "message/send",
+      "skill": "respond_proposal",
+      "action": "accept",
+      "room_status": "AWAITING_HUMAN_CONSENT",
+      "task_state": "AUTH_REQUIRED"
+    },
+    {
+      "step": 9,
+      "actor": "both",
+      "protocol": "a2a+mcp",
+      "skill": "request_human_consent",
+      "task_state": "AUTH_REQUIRED",
+      "mcp_elicitation_mode": "url",
+      "human_action_required": true
+    }
+  ]
+}
