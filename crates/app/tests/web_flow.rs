@@ -719,6 +719,88 @@ async fn verified_enclave_flow_private_hold_disclose_and_match_token_refresh(poo
     .await;
     assert_eq!(refreshed.status, StatusCode::OK);
     assert!(refreshed.body.contains(r#""ok":true"#));
+
+    let post_connected_submit = http_req(
+        &app.base_url,
+        Method::POST,
+        &format!("/r/{tok_s}/verified-submit"),
+        Some(json!({ "room_key": room_key, "party_token": seeker_pt.as_str() })),
+    )
+    .await;
+    assert_eq!(post_connected_submit.status, StatusCode::CONFLICT);
+    assert!(post_connected_submit.body.contains("invalid_state"));
+
+    let store = RoomStore::new(pool.clone(), Arc::new(EngineCompute::new()));
+    let early_level =
+        VerificationLevel::verified([CheckKind::Identity, CheckKind::BusinessRegistration]);
+    let early_invite = store.create(&early_level).await.unwrap();
+    let early_tok_s = early_invite.token_seeker.to_hex();
+    let early_key = early_invite.key.to_hex();
+    let early_pt = mint_party_token(
+        mock.keys.active(),
+        early_invite.room_id,
+        EnclaveSide::Seeker,
+        &enclave_level,
+        clear_checks,
+        "kakao:early_seeker",
+        DisclosureChoice::Hold,
+    );
+
+    let created_res = http_req(
+        &app.base_url,
+        Method::POST,
+        &format!("/r/{early_tok_s}/verified-submit"),
+        Some(json!({ "room_key": early_key, "party_token": early_pt.as_str() })),
+    )
+    .await;
+    assert_eq!(created_res.status, StatusCode::CONFLICT);
+    assert!(created_res.body.contains("invalid_state"));
+
+    store
+        .submit(
+            early_invite.room_id,
+            Side::Seeker,
+            &early_invite.token_seeker,
+            &early_invite.key,
+            &Submission::seeker(
+                early_level.clone(),
+                SeekerInput::new(sample_seeker_constraints(clear_checks)),
+            ),
+        )
+        .await
+        .unwrap();
+    let waiting_partner_res = http_req(
+        &app.base_url,
+        Method::POST,
+        &format!("/r/{early_tok_s}/verified-submit"),
+        Some(json!({ "room_key": early_key, "party_token": early_pt.as_str() })),
+    )
+    .await;
+    assert_eq!(waiting_partner_res.status, StatusCode::CONFLICT);
+    assert!(waiting_partner_res.body.contains("invalid_state"));
+
+    store
+        .submit(
+            early_invite.room_id,
+            Side::Tutor,
+            &early_invite.token_tutor,
+            &early_invite.key,
+            &Submission::tutor(
+                early_level,
+                TutorInput::new(sample_tutor_constraints(clear_checks, true)),
+            ),
+        )
+        .await
+        .unwrap();
+    let negotiating_res = http_req(
+        &app.base_url,
+        Method::POST,
+        &format!("/r/{early_tok_s}/verified-submit"),
+        Some(json!({ "room_key": early_key, "party_token": early_pt.as_str() })),
+    )
+    .await;
+    assert_eq!(negotiating_res.status, StatusCode::CONFLICT);
+    assert!(negotiating_res.body.contains("invalid_state"));
 }
 
 #[sqlx::test(migrations = "../../migrations")]

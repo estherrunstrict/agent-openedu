@@ -985,6 +985,12 @@ async fn verified_submit(
     if matches!(seat.view.status, RoomStatus::Expired | RoomStatus::Declined) {
         return api_error(StatusCode::GONE, "room_closed");
     }
+    if !matches!(
+        seat.view.status,
+        RoomStatus::AwaitingHumanConsent | RoomStatus::Held
+    ) {
+        return api_error(StatusCode::CONFLICT, "invalid_state");
+    }
     if !seat.view.level.is_verified() {
         return api_error(StatusCode::BAD_REQUEST, "level_mismatch");
     }

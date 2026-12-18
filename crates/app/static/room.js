@@ -3,7 +3,11 @@
 
   const HEX64 = /^[0-9a-f]{64}$/;
   const page = () => document.body.dataset.page || "";
-  const token = () => document.body.dataset.token || "";
+  const token = () => {
+    if (document.body.dataset.token) return document.body.dataset.token;
+    const match = /^\/r\/([^/]+)/.exec(location.pathname);
+    return match ? match[1] : "";
+  };
   const one = (sel, root = document) => root.querySelector(sel);
   const all = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
@@ -312,6 +316,10 @@
 
   function init() {
     const cur = page();
+    if (cur === "report" || cur === "expired") {
+      clearSavedKey();
+      return;
+    }
     if (cur === "return") {
       handleReturnPage();
       return;
