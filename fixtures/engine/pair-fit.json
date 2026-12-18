@@ -1,0 +1,49 @@
+{
+  "seeker": {
+    "max_budget_won": 95000,
+    "learner_profile": {
+      "anxiety_band": "low",
+      "wtc_band": "moderate",
+      "dimensions": {
+        "logical": 4,
+        "creative": 3,
+        "inquiry": 4,
+        "resilience": 4,
+        "expression": 4
+      },
+      "archetype": "confident_learner"
+    },
+    "goal_track": "business_conversation",
+    "slot_mask": [2031616, 0, 0],
+    "modality": "online",
+    "district_band": "gangnam_seocho",
+    "age_band": "adult_exec",
+    "credential_checks": {
+      "identity": "not_checked",
+      "business_registration": "not_checked",
+      "personal_tutor_registration": "not_checked"
+    }
+  },
+  "tutor": {
+    "min_floor_won": 65000,
+    "tutor_archetype": "type_b_academic",
+    "supported_tracks": [
+      "business_conversation",
+      "presentation",
+      "toeic_speaking"
+    ],
+    "supported_age_bands": [
+      "adult_exec",
+      "high"
+    ],
+    "slot_mask": [4063232, 0, 0],
+    "modality": "hybrid",
+    "district_band": "gangnam_seocho",
+    "open_edu_affiliated": true,
+    "credential_checks": {
+      "identity": "not_checked",
+      "business_registration": "not_checked",
+      "personal_tutor_registration": "not_checked"
+    }
+  }
+}

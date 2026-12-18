@@ -1,0 +1,48 @@
+{
+  "seeker": {
+    "max_budget_won": 45000,
+    "learner_profile": {
+      "anxiety_band": "high",
+      "wtc_band": "low",
+      "dimensions": {
+        "logical": 3,
+        "creative": 4,
+        "inquiry": 3,
+        "resilience": 2,
+        "expression": 4
+      },
+      "archetype": "support_needed_learner"
+    },
+    "goal_track": "fluency_first",
+    "slot_mask": [458752, 0, 0],
+    "modality": "in_person",
+    "district_band": "gangnam_seocho",
+    "age_band": "elem_upper",
+    "credential_checks": {
+      "identity": "clear",
+      "business_registration": "not_checked",
+      "personal_tutor_registration": "not_checked"
+    }
+  },
+  "tutor": {
+    "min_floor_won": 95000,
+    "tutor_archetype": "type_a_warm",
+    "supported_tracks": [
+      "fluency_first",
+      "balanced"
+    ],
+    "supported_age_bands": [
+      "elem_lower",
+      "elem_upper"
+    ],
+    "slot_mask": [983040, 0, 0],
+    "modality": "in_person",
+    "district_band": "gangnam_seocho",
+    "open_edu_affiliated": false,
+    "credential_checks": {
+      "identity": "clear",
+      "business_registration": "not_checked",
+      "personal_tutor_registration": "not_checked"
+    }
+  }
+}

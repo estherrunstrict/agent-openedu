@@ -1,0 +1,31 @@
+{
+  "report": {
+    "fit_tier": "strong_fit",
+    "fee_compatibility": "strong_overlap",
+    "suggested_fee_band": {
+      "min_won": 60000,
+      "max_won": 80000
+    },
+    "overlapping_slot_count": 4,
+    "curriculum_fit_band": "strong",
+    "open_edu_affiliated": true,
+    "verification_summary": {
+      "checked": [],
+      "all_clear": true
+    }
+  },
+  "seeker_private": {
+    "own_fee_band": {
+      "min_won": 80000,
+      "max_won": 100000
+    },
+    "negotiation_guidance": "ready_to_propose"
+  },
+  "tutor_private": {
+    "own_fee_band": {
+      "min_won": 60000,
+      "max_won": 80000
+    },
+    "negotiation_guidance": "ready_to_propose"
+  }
+}

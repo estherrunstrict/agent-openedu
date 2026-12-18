@@ -1,0 +1,30 @@
+{
+  "report": {
+    "fit_tier": "no_fit",
+    "fee_compatibility": "out_of_range",
+    "suggested_fee_band": null,
+    "overlapping_slot_count": 3,
+    "curriculum_fit_band": "strong",
+    "open_edu_affiliated": false,
+    "verification_summary": {
+      "checked": [
+        "identity"
+      ],
+      "all_clear": true
+    }
+  },
+  "seeker_private": {
+    "own_fee_band": {
+      "min_won": 40000,
+      "max_won": 60000
+    },
+    "negotiation_guidance": "adjust_fee_expectation"
+  },
+  "tutor_private": {
+    "own_fee_band": {
+      "min_won": 80000,
+      "max_won": 100000
+    },
+    "negotiation_guidance": "adjust_fee_expectation"
+  }
+}
