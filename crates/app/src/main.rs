@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use app::cli;
 use app::config::Config;
 use clap::{Parser, Subcommand};
 use sqlx::PgPool;
@@ -27,22 +28,45 @@ enum Command {
     },
     /// Apply pending database migrations.
     Migrate,
+    /// Evaluate a seeker-tutor pair fixture or project a public tutor card.
+    Engine(cli::engine::EngineArgs),
+    /// Run performance benchmarks.
+    Bench {
+        #[command(subcommand)]
+        target: cli::bench::BenchTarget,
+    },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let config = match Config::from_env() {
-        Ok(config) => config,
-        Err(err) => {
-            eprintln!("tutor-agent: {err}");
-            return ExitCode::FAILURE;
+    match cli.command {
+        Command::Engine(args) => return cli::engine::run(&args),
+        Command::Bench { target } => return cli::bench::run(&target),
+        Command::Serve { host, port } => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(serve(&config, host, port).await)
         }
-    };
-    let result = match cli.command {
-        Command::Serve { host, port } => serve(&config, host, port).await,
-        Command::Migrate => migrate(&config).await,
-    };
+        Command::Migrate => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(migrate(&config).await)
+        }
+    }
+}
+
+fn report_result(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
