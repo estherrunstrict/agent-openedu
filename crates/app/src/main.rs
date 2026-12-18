@@ -32,6 +32,13 @@ enum Command {
     Engine(cli::engine::EngineArgs),
     /// Drive, benchmark, or generate dev keys for the verification enclave.
     Enclave(cli::enclave::EnclaveArgs),
+    /// Manage and search the anonymous banded tutor directory.
+    Directory {
+        #[command(subcommand)]
+        command: cli::directory::DirectoryCommand,
+    },
+    /// Manage blind match rooms in Postgres.
+    Room(cli::room::RoomArgs),
     /// Run performance benchmarks.
     Bench {
         #[command(subcommand)]
@@ -43,9 +50,41 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Engine(args) => return cli::engine::run(&args),
-        Command::Enclave(args) => return report_result(cli::enclave::run(args).await),
-        Command::Bench { target } => return cli::bench::run(&target),
+        Command::Engine(args) => cli::engine::run(&args),
+        Command::Enclave(args) => report_result(cli::enclave::run(args).await),
+        Command::Bench {
+            target: cli::bench::BenchTarget::Room { rooms },
+        } => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(cli::room::bench(&config, rooms).await)
+        }
+        Command::Bench { target } => cli::bench::run(&target),
+        Command::Directory { command } => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(run_directory(&config, command).await)
+        }
+        Command::Room(args) => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(cli::room::run(&config, args).await)
+        }
         Command::Serve { host, port } => {
             let config = match Config::from_env() {
                 Ok(config) => config,
@@ -95,7 +134,26 @@ async fn serve(config: &Config, host: IpAddr, port: u16) -> Result<(), Box<dyn s
         .try_init();
     let pool = pool(config)?;
     let pool_for_close = pool.clone();
-    let app = app::http::router(pool);
+
+    let public_origin = match std::env::var("PUBLIC_ORIGIN") {
+        Ok(val) if !val.trim().is_empty() => config.public_origin.clone(),
+        _ => format!("http://{host}:{port}"),
+    };
+    let enclave: Option<std::sync::Arc<dyn app::enclave::EnclaveClient>> =
+        match config.enclave.as_ref() {
+            Some(enclave_cfg) => {
+                let client = app::enclave::HttpEnclave::connect(enclave_cfg, config.env).await?;
+                Some(std::sync::Arc::new(client))
+            }
+            None => None,
+        };
+    let agent_config = app::agent::AgentConfig {
+        public_origin,
+        enclave_origin: config.enclave_origin.clone(),
+        allow_loopback_push_for_tests: config.allow_loopback_push_for_tests,
+    };
+
+    let app = app::http::router_with_config(pool, agent_config, enclave);
     let addr = SocketAddr::from((host, port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");
@@ -132,4 +190,17 @@ async fn migrate(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let applied = app::migrate(&pool).await?;
     eprintln!("tutor-agent: {applied} migrations applied");
     Ok(())
+}
+
+async fn run_directory(
+    config: &Config,
+    command: cli::directory::DirectoryCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&config.database_url)
+        .await?;
+    let result = cli::directory::run(pool.clone(), command).await;
+    pool.close().await;
+    result
 }
