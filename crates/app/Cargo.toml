@@ -16,14 +16,17 @@ engine = { path = "../engine", version = "0.1.0" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-rand = "0.10.4"
+rand = "0.10.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki", "macros", "migrate"] }
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki", "macros", "migrate", "uuid", "time", "json"] }
 thiserror = "2.0.21"
+time = "0.3.55"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "server"] }
