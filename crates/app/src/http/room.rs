@@ -1,5 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use askama::Template;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -21,7 +23,10 @@ use zeroize::Zeroizing;
 
 use crate::agent::a2a_schema::TaskState;
 use crate::agent::a2a_tasks::A2aTaskStore;
+use crate::config::DEFAULT_ENCLAVE_DAILY_CAP;
 use crate::enclave::{CombineInput, EnclaveClient};
+use crate::http::funnel::ClientAddr;
+use crate::http::limit::{RateLimiter, api_limit_response, page_limit_redirect};
 use crate::http::pay::format_won;
 use crate::rooms::repo::expire_room_in;
 use crate::rooms::{
@@ -31,6 +36,8 @@ use crate::rooms::{
 
 const ACTION_BODY_LIMIT: usize = 32 * 1024;
 const MAX_CONTACT_CHANNEL_LEN: usize = 128;
+const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_CACHE_ENTRIES: usize = 4_096;
 
 pub const STRICT_WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
     font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
@@ -45,6 +52,7 @@ pub struct RoomWebState {
     pub public_origin: String,
     pub enclave_origin: String,
     pub verified_cache: Arc<VerifiedRoomCache>,
+    pub rate_limiter: Arc<RateLimiter>,
 }
 
 impl RoomWebState {
@@ -64,7 +72,13 @@ impl RoomWebState {
             public_origin: public_origin.trim_end_matches('/').to_owned(),
             enclave_origin: enclave_origin.trim_end_matches('/').to_owned(),
             verified_cache: Arc::new(VerifiedRoomCache::default()),
+            rate_limiter: Arc::new(RateLimiter::new(DEFAULT_ENCLAVE_DAILY_CAP)),
         }
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<RateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 }
 
@@ -75,7 +89,6 @@ struct VerifiedHold {
     tutor_private: PrivateAdvice,
 }
 
-#[derive(Default)]
 struct VerifiedRoomEntry {
     seeker_party_token: Option<PartyToken>,
     tutor_party_token: Option<PartyToken>,
@@ -87,6 +100,25 @@ struct VerifiedRoomEntry {
     disclosures: EnclaveDisclosures,
     match_token: Option<MatchToken>,
     match_payload: Option<MatchPayload>,
+    updated_at: Instant,
+}
+
+impl Default for VerifiedRoomEntry {
+    fn default() -> Self {
+        Self {
+            seeker_party_token: None,
+            tutor_party_token: None,
+            seeker_participant_token: None,
+            tutor_participant_token: None,
+            self_declared_seeker_contact: None,
+            self_declared_tutor_contact: None,
+            hold: None,
+            disclosures: EnclaveDisclosures::default(),
+            match_token: None,
+            match_payload: None,
+            updated_at: Instant::now(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -99,9 +131,30 @@ impl VerifiedRoomCache {
         self.rooms.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn entry_mut(
+        map: &mut HashMap<Uuid, VerifiedRoomEntry>,
+        room_id: Uuid,
+    ) -> &mut VerifiedRoomEntry {
+        let now = Instant::now();
+        if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&room_id) {
+            map.retain(|_, entry| now.saturating_duration_since(entry.updated_at) < CACHE_TTL);
+            if map.len() >= MAX_CACHE_ENTRIES
+                && let Some(oldest_id) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.updated_at)
+                    .map(|(id, _)| *id)
+            {
+                map.remove(&oldest_id);
+            }
+        }
+        let entry = map.entry(room_id).or_default();
+        entry.updated_at = now;
+        entry
+    }
+
     fn set_self_declared_contact(&self, room_id: Uuid, side: Side, contact: String) {
         let mut map = self.lock();
-        let entry = map.entry(room_id).or_default();
+        let entry = Self::entry_mut(&mut map, room_id);
         let secret = Some(Zeroizing::new(contact));
         match side {
             Side::Seeker => entry.self_declared_seeker_contact = secret,
@@ -125,7 +178,7 @@ impl VerifiedRoomCache {
         participant_token: ParticipantToken,
     ) -> Option<(PartyToken, PartyToken, EnclaveDisclosures)> {
         let mut map = self.lock();
-        let entry = map.entry(room_id).or_default();
+        let entry = Self::entry_mut(&mut map, room_id);
         match side {
             Side::Seeker => {
                 entry.seeker_party_token = Some(party_token);
@@ -154,7 +207,7 @@ impl VerifiedRoomCache {
 
     fn set_hold(&self, room_id: Uuid, hold: VerifiedHold) {
         let mut map = self.lock();
-        let entry = map.entry(room_id).or_default();
+        let entry = Self::entry_mut(&mut map, room_id);
         entry.hold = Some(hold);
     }
 
@@ -228,7 +281,7 @@ impl VerifiedRoomCache {
         match_payload: MatchPayload,
     ) {
         let mut map = self.lock();
-        let entry = map.entry(room_id).or_default();
+        let entry = Self::entry_mut(&mut map, room_id);
         entry.seeker_party_token = None;
         entry.tutor_party_token = None;
         entry.seeker_participant_token = None;
@@ -246,7 +299,7 @@ impl VerifiedRoomCache {
 
     fn update_match_token(&self, room_id: Uuid, token: MatchToken, payload: MatchPayload) {
         let mut map = self.lock();
-        let entry = map.entry(room_id).or_default();
+        let entry = Self::entry_mut(&mut map, room_id);
         entry.match_token = Some(token);
         entry.match_payload = Some(payload);
     }
@@ -443,10 +496,19 @@ impl RoomWebState {
     async fn start_enclave_session(
         &self,
         seat: &Seat,
-    ) -> Result<String, (StatusCode, &'static str)> {
+        ip: IpAddr,
+        route: &'static str,
+    ) -> Result<String, Response> {
         let Some(ref enclave) = self.enclave else {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "enclave_unavailable"));
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "enclave_unavailable",
+            ));
         };
+        let permit = self
+            .rate_limiter
+            .acquire_enclave_session(ip)
+            .map_err(|hit| api_limit_response(route, hit))?;
         let enclave_side = match seat.side {
             Side::Seeker => EnclaveSide::Seeker,
             Side::Tutor => EnclaveSide::Tutor,
@@ -466,10 +528,13 @@ impl RoomWebState {
             room_expires_at,
         };
         let return_url = format!("{}/r/{}/return", self.public_origin, seat.token_hex);
-        let opened = enclave
-            .create_web_session(&spec, &return_url)
-            .await
-            .map_err(|_| (StatusCode::BAD_GATEWAY, "enclave_unavailable"))?;
+        let opened = match enclave.create_web_session(&spec, &return_url).await {
+            Ok(opened) => opened,
+            Err(_) => {
+                self.rate_limiter.release_enclave_session(permit);
+                return Err(api_error(StatusCode::BAD_GATEWAY, "enclave_unavailable"));
+            }
+        };
         Ok(format!(
             "{}/s/{}",
             self.enclave_origin,
@@ -700,6 +765,7 @@ async fn room_entry(State(state): State<RoomWebState>, Path(raw_token): Path<Str
 async fn consent_page(
     State(state): State<RoomWebState>,
     Path(raw_token): Path<String>,
+    client: ClientAddr,
 ) -> Response {
     let seat = match state.load_seat(&raw_token).await {
         Ok(Some(seat)) => seat,
@@ -724,6 +790,11 @@ async fn consent_page(
     }
     if seat.view.status != RoomStatus::AwaitingHumanConsent {
         return Redirect::to(&format!("/r/{}/waiting", seat.token_hex)).into_response();
+    }
+    if seat.view.level.is_verified()
+        && let Some(hit) = state.rate_limiter.peek_enclave_session(client.bucket_ip())
+    {
+        return page_limit_redirect("/r/{token}/consent", hit);
     }
     render_consent_page(&seat)
 }
@@ -785,6 +856,7 @@ struct ConsentSubmitBody {
 async fn consent_submit(
     State(state): State<RoomWebState>,
     Path(raw_token): Path<String>,
+    client: ClientAddr,
     Json(body): Json<ConsentSubmitBody>,
 ) -> Response {
     let seat = match state.load_seat(&raw_token).await {
@@ -806,13 +878,16 @@ async fn consent_submit(
     }
 
     if seat.view.level.is_verified() {
-        return match state.start_enclave_session(&seat).await {
+        return match state
+            .start_enclave_session(&seat, client.bucket_ip(), "/r/{token}/consent")
+            .await
+        {
             Ok(redirect_url) => Json(json!({
                 "status": "ENCLAVE_REDIRECT",
                 "redirect_url": redirect_url,
             }))
             .into_response(),
-            Err((status, code)) => api_error(status, code),
+            Err(resp) => resp,
         };
     }
 
@@ -1247,6 +1322,7 @@ async fn disclose_submit(
 async fn reverify_start(
     State(state): State<RoomWebState>,
     Path(raw_token): Path<String>,
+    client: ClientAddr,
     Json(body): Json<KeyOnlyBody>,
 ) -> Response {
     let seat = match state.load_seat(&raw_token).await {
@@ -1263,13 +1339,16 @@ async fn reverify_start(
     if RoomWebState::verify_room_key(&seat, &body.room_key).is_err() {
         return api_error(StatusCode::BAD_REQUEST, "invalid_room_key");
     }
-    match state.start_enclave_session(&seat).await {
+    match state
+        .start_enclave_session(&seat, client.bucket_ip(), "/r/{token}/reverify-start")
+        .await
+    {
         Ok(redirect_url) => Json(json!({
             "status": "ENCLAVE_REDIRECT",
             "redirect_url": redirect_url,
         }))
         .into_response(),
-        Err((status, code)) => api_error(status, code),
+        Err(resp) => resp,
     }
 }
 

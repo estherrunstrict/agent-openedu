@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · agent.openedu4u.com{% endblock %}
+{% block page_id %}limited{% endblock %}
+{% block content %}
+<div class="content" data-limit-kind="{{ kind }}">
+<div class="stack-8">
+<span class="chip {{ chip_class }}">{{ chip_label }}</span>
+<h1 class="h1">{{ heading }}</h1>
+<p class="lead">{{ body }}</p>
+</div>
+
+{% if let Some(extra) = note %}
+<section class="card card-subtle">
+<p class="eyebrow">안내</p>
+<p class="sub">{{ extra }}</p>
+</section>
+{% endif %}
+
+<div class="actions">
+<a class="btn" href="/">{{ cta }}</a>
+</div>
+</div>
+{% endblock %}

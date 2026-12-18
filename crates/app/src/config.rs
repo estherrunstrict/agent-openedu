@@ -3,13 +3,17 @@ use std::fmt;
 use enclave::AttestationPolicy;
 use thiserror::Error;
 
+use crate::http::funnel::TrustedProxies;
+
 pub const DEFAULT_PUBLIC_ORIGIN: &str = "http://127.0.0.1:3000";
 pub const DEFAULT_ENCLAVE_ORIGIN: &str = "http://127.0.0.1:4000";
 pub const DEFAULT_TRIAL_DEPOSIT_WON: i64 = 20_000;
 pub const DEFAULT_FAKE_WEBHOOK_SECRET: &str = "fake-webhook-secret";
+pub const DEFAULT_TOSS_API_BASE: &str = "https://api.tosspayments.com";
 pub const DEFAULT_RESULT_RETENTION_DAYS: u32 = 7;
 pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 5 * 60;
 pub const DEFAULT_REFUND_BACKOFF_MS: u64 = 100;
+pub const DEFAULT_ENCLAVE_DAILY_CAP: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppEnv {
@@ -36,19 +40,65 @@ impl fmt::Debug for PaymentSetup {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct TossConfig {
+    pub secret_key: String,
+    pub client_key: String,
+    pub api_base: String,
+}
+
+impl fmt::Debug for TossConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TossConfig")
+            .field("secret_key", &"[REDACTED]")
+            .field("client_key", &self.client_key)
+            .field("api_base", &self.api_base)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub database_url: String,
     pub env: AppEnv,
     pub enclave: Option<EnclaveConfig>,
     pub public_origin: String,
+    pub public_origin_explicit: bool,
     pub enclave_origin: String,
     pub allow_loopback_push_for_tests: bool,
     pub payment: PaymentSetup,
+    pub toss: Option<TossConfig>,
     pub trial_deposit_won: i64,
     pub result_retention_days: u32,
     pub sweep_interval_secs: u64,
     pub refund_backoff_ms: u64,
+    pub trusted_proxies: TrustedProxies,
+    pub enclave_daily_cap: u64,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &"[REDACTED]")
+            .field("env", &self.env)
+            .field("enclave", &self.enclave)
+            .field("public_origin", &self.public_origin)
+            .field("public_origin_explicit", &self.public_origin_explicit)
+            .field("enclave_origin", &self.enclave_origin)
+            .field(
+                "allow_loopback_push_for_tests",
+                &self.allow_loopback_push_for_tests,
+            )
+            .field("payment", &self.payment)
+            .field("toss", &self.toss)
+            .field("trial_deposit_won", &self.trial_deposit_won)
+            .field("result_retention_days", &self.result_retention_days)
+            .field("sweep_interval_secs", &self.sweep_interval_secs)
+            .field("refund_backoff_ms", &self.refund_backoff_ms)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("enclave_daily_cap", &self.enclave_daily_cap)
+            .finish()
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -120,19 +170,7 @@ impl Config {
                 url,
                 attestation: attestation.unwrap_or(AttestationPolicy::Nitro(None)),
             });
-        let public_origin = lookup("PUBLIC_ORIGIN")
-            .map(|v| v.trim().trim_end_matches('/').to_owned())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_PUBLIC_ORIGIN.to_owned());
-        let enclave_origin = lookup("ENCLAVE_ORIGIN")
-            .map(|v| v.trim().trim_end_matches('/').to_owned())
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                enclave
-                    .as_ref()
-                    .map(|cfg| cfg.url.trim_end_matches('/').to_owned())
-            })
-            .unwrap_or_else(|| DEFAULT_ENCLAVE_ORIGIN.to_owned());
+
         let allow_loopback_push_for_tests = match lookup("ALLOW_LOOPBACK_PUSH_FOR_TESTS")
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty())
@@ -154,10 +192,67 @@ impl Config {
                 });
             }
         };
+
+        let raw_gateway = lookup("PAYMENT_GATEWAY");
+        let explicit_gateway = raw_gateway
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if env == AppEnv::Production && explicit_gateway == Some("fake") {
+            return Err(ConfigError::ForbiddenInProduction {
+                var: "PAYMENT_GATEWAY",
+                value: "fake",
+            });
+        }
+        let toss = if explicit_gateway == Some("toss") {
+            Some(parse_toss_config(
+                env,
+                lookup("TOSS_SECRET_KEY").as_deref(),
+                lookup("TOSS_CLIENT_KEY").as_deref(),
+                lookup("TOSS_API_BASE").as_deref(),
+            )?)
+        } else {
+            None
+        };
+
+        let parsed_public_origin = parse_origin(
+            env,
+            "PUBLIC_ORIGIN",
+            lookup("PUBLIC_ORIGIN").as_deref(),
+            false,
+        )?;
+        let parsed_enclave_origin = parse_origin(
+            env,
+            "ENCLAVE_ORIGIN",
+            lookup("ENCLAVE_ORIGIN").as_deref(),
+            false,
+        )?;
+
+        let trusted_proxies = parse_trusted_proxies(env, lookup("TRUSTED_PROXIES").as_deref())?;
+
+        let (public_origin, public_origin_explicit) = match parsed_public_origin {
+            Some(origin) => (origin, true),
+            None if env == AppEnv::Production => {
+                return Err(ConfigError::Missing("PUBLIC_ORIGIN"));
+            }
+            None => (DEFAULT_PUBLIC_ORIGIN.to_owned(), false),
+        };
+
+        let enclave_origin = match (parsed_enclave_origin, enclave.as_ref(), env) {
+            (Some(origin), _, _) => origin,
+            (None, Some(_), AppEnv::Production) => {
+                return Err(ConfigError::Missing("ENCLAVE_ORIGIN"));
+            }
+            (None, Some(cfg), AppEnv::Development) => cfg.url.trim_end_matches('/').to_owned(),
+            (None, None, _) => DEFAULT_ENCLAVE_ORIGIN.to_owned(),
+        };
+
         let payment = parse_payment_setup(
-            lookup("PAYMENT_GATEWAY").as_deref(),
+            env,
+            explicit_gateway,
             lookup("PAYMENT_WEBHOOK_SECRET").as_deref(),
         )?;
+
         let trial_deposit_won = parse_trial_deposit_won(lookup("TRIAL_DEPOSIT_WON").as_deref())?;
         let result_retention_days =
             parse_retention_days(lookup("RESULT_RETENTION_DAYS").as_deref())?;
@@ -171,18 +266,28 @@ impl Config {
             DEFAULT_REFUND_BACKOFF_MS,
             "REFUND_BACKOFF_MS",
         )?;
+        let enclave_daily_cap = parse_u64(
+            lookup("ENCLAVE_DAILY_CAP").as_deref(),
+            DEFAULT_ENCLAVE_DAILY_CAP,
+            "ENCLAVE_DAILY_CAP",
+        )?;
+
         Ok(Self {
             database_url,
             env,
             enclave,
             public_origin,
+            public_origin_explicit,
             enclave_origin,
             allow_loopback_push_for_tests,
             payment,
+            toss,
             trial_deposit_won,
             result_retention_days,
             sweep_interval_secs,
             refund_backoff_ms,
+            trusted_proxies,
+            enclave_daily_cap,
         })
     }
 
@@ -200,11 +305,18 @@ impl Config {
 }
 
 fn parse_payment_setup(
+    env: AppEnv,
     gateway: Option<&str>,
     webhook_secret: Option<&str>,
 ) -> Result<PaymentSetup, ConfigError> {
-    match gateway.map(str::trim).filter(|s| !s.is_empty()) {
+    match gateway {
         None | Some("fake") => {
+            if env == AppEnv::Production {
+                return Err(ConfigError::ForbiddenInProduction {
+                    var: "PAYMENT_GATEWAY",
+                    value: "fake",
+                });
+            }
             let secret = webhook_secret
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -214,10 +326,108 @@ fn parse_payment_setup(
                 webhook_secret: secret,
             })
         }
+        Some("toss") => Ok(PaymentSetup::Fake {
+            webhook_secret: DEFAULT_FAKE_WEBHOOK_SECRET.to_owned(),
+        }),
         Some(_) => Err(ConfigError::Invalid {
             var: "PAYMENT_GATEWAY",
         }),
     }
+}
+
+fn parse_toss_config(
+    env: AppEnv,
+    secret_key: Option<&str>,
+    client_key: Option<&str>,
+    api_base: Option<&str>,
+) -> Result<TossConfig, ConfigError> {
+    let secret = secret_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ConfigError::Missing("TOSS_SECRET_KEY"))?;
+    let client = client_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ConfigError::Missing("TOSS_CLIENT_KEY"))?;
+    let base = parse_origin(env, "TOSS_API_BASE", api_base, false)?
+        .unwrap_or_else(|| DEFAULT_TOSS_API_BASE.to_owned());
+
+    if env == AppEnv::Production {
+        if secret.starts_with("test_") {
+            return Err(ConfigError::ForbiddenInProduction {
+                var: "TOSS_SECRET_KEY",
+                value: "test_*",
+            });
+        }
+        if client.starts_with("test_") {
+            return Err(ConfigError::ForbiddenInProduction {
+                var: "TOSS_CLIENT_KEY",
+                value: "test_*",
+            });
+        }
+    }
+
+    Ok(TossConfig {
+        secret_key: secret.to_owned(),
+        client_key: client.to_owned(),
+        api_base: base,
+    })
+}
+
+fn parse_origin(
+    env: AppEnv,
+    var: &'static str,
+    raw: Option<&str>,
+    required: bool,
+) -> Result<Option<String>, ConfigError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        if required {
+            return Err(ConfigError::Missing(var));
+        }
+        return Ok(None);
+    };
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.bytes().any(|b| {
+        b.is_ascii_control()
+            || matches!(
+                b,
+                b' ' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'\\' | b'@'
+            )
+    }) {
+        return Err(ConfigError::Invalid { var });
+    }
+    let authority = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        if env == AppEnv::Production {
+            return Err(ConfigError::ForbiddenInProduction {
+                var,
+                value: "http://",
+            });
+        }
+        rest
+    } else {
+        return Err(ConfigError::Invalid { var });
+    };
+    if authority.is_empty() || authority.contains('/') {
+        return Err(ConfigError::Invalid { var });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub fn parse_trusted_proxies(
+    env: AppEnv,
+    raw: Option<&str>,
+) -> Result<TrustedProxies, ConfigError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        if env == AppEnv::Production {
+            return Err(ConfigError::Missing("TRUSTED_PROXIES"));
+        }
+        return Ok(TrustedProxies::empty());
+    };
+    TrustedProxies::parse(raw).map_err(|_| ConfigError::Invalid {
+        var: "TRUSTED_PROXIES",
+    })
 }
 
 fn parse_trial_deposit_won(raw: Option<&str>) -> Result<i64, ConfigError> {
@@ -295,19 +505,27 @@ mod tests {
     }
 
     #[test]
-    fn reads_database_url_and_payment_defaults() {
+    fn reads_database_url_and_payment_defaults_and_redacts_debug() {
         let config = Config::from_lookup(map_lookup(&[(
             "DATABASE_URL",
-            "postgres://localhost/agent_openedu",
+            "postgres://user:super-secret-db-pass@localhost/agent_openedu",
         )]))
         .unwrap();
-        assert_eq!(config.database_url, "postgres://localhost/agent_openedu");
+        assert_eq!(
+            config.database_url,
+            "postgres://user:super-secret-db-pass@localhost/agent_openedu"
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("super-secret-db-pass"));
+        assert!(debug.contains("[REDACTED]"));
         assert_eq!(config.env, AppEnv::Development);
         assert_eq!(config.enclave, None);
         assert_eq!(config.trial_deposit_won, DEFAULT_TRIAL_DEPOSIT_WON);
         assert_eq!(config.result_retention_days, DEFAULT_RESULT_RETENTION_DAYS);
         assert_eq!(config.sweep_interval_secs, DEFAULT_SWEEP_INTERVAL_SECS);
         assert_eq!(config.refund_backoff_ms, DEFAULT_REFUND_BACKOFF_MS);
+        assert_eq!(config.enclave_daily_cap, DEFAULT_ENCLAVE_DAILY_CAP);
+        assert!(config.trusted_proxies.is_empty());
         assert_eq!(
             config.payment,
             PaymentSetup::Fake {
@@ -361,12 +579,16 @@ mod tests {
             ("RESULT_RETENTION_DAYS", "14"),
             ("SWEEP_INTERVAL_SECS", "60"),
             ("REFUND_BACKOFF_MS", "25"),
+            ("ENCLAVE_DAILY_CAP", "250"),
+            ("TRUSTED_PROXIES", "127.0.0.1/32, 10.0.0.0/8"),
         ]))
         .unwrap();
         assert_eq!(cfg.trial_deposit_won, 0);
         assert_eq!(cfg.result_retention_days, 14);
         assert_eq!(cfg.sweep_interval_secs, 60);
         assert_eq!(cfg.refund_backoff_ms, 25);
+        assert_eq!(cfg.enclave_daily_cap, 250);
+        assert!(cfg.trusted_proxies.contains("10.1.2.3".parse().unwrap()));
         assert!(!format!("{cfg:?}").contains("top-secret-hmac"));
 
         assert_eq!(
@@ -399,5 +621,111 @@ mod tests {
                 var: "SWEEP_INTERVAL_SECS",
             }
         );
+    }
+
+    #[test]
+    fn production_accepts_hardened_config_and_rejects_every_unsafe_var() {
+        let base = [
+            ("AGENT_ENV", "production"),
+            ("DATABASE_URL", "postgres://user:pw@localhost/agent_openedu"),
+            ("PUBLIC_ORIGIN", "https://agent.openedu4u.com"),
+            ("ENCLAVE_ORIGIN", "https://auth.agent.openedu4u.com"),
+            ("TRUSTED_PROXIES", "172.30.0.0/24"),
+            ("ENCLAVE_ATTESTATION", "nitro"),
+            ("PAYMENT_GATEWAY", "toss"),
+            ("TOSS_SECRET_KEY", "live_sk_secret_value"),
+            ("TOSS_CLIENT_KEY", "live_ck_client_value"),
+        ];
+        let valid = Config::from_lookup(map_lookup(&base)).unwrap();
+        assert_eq!(valid.env, AppEnv::Production);
+        assert!(!format!("{valid:?}").contains("live_sk_secret_value"));
+        assert!(!format!("{valid:?}").contains("user:pw"));
+
+        let cases: &[(&str, Option<&str>, ConfigError)] = &[
+            (
+                "PAYMENT_GATEWAY",
+                Some("fake"),
+                ConfigError::ForbiddenInProduction {
+                    var: "PAYMENT_GATEWAY",
+                    value: "fake",
+                },
+            ),
+            (
+                "PAYMENT_GATEWAY",
+                None,
+                ConfigError::ForbiddenInProduction {
+                    var: "PAYMENT_GATEWAY",
+                    value: "fake",
+                },
+            ),
+            (
+                "TOSS_SECRET_KEY",
+                Some("test_sk_123"),
+                ConfigError::ForbiddenInProduction {
+                    var: "TOSS_SECRET_KEY",
+                    value: "test_*",
+                },
+            ),
+            (
+                "ENCLAVE_ATTESTATION",
+                Some("local"),
+                ConfigError::ForbiddenInProduction {
+                    var: "ENCLAVE_ATTESTATION",
+                    value: "local",
+                },
+            ),
+            ("PUBLIC_ORIGIN", None, ConfigError::Missing("PUBLIC_ORIGIN")),
+            (
+                "PUBLIC_ORIGIN",
+                Some("http://agent.openedu4u.com"),
+                ConfigError::ForbiddenInProduction {
+                    var: "PUBLIC_ORIGIN",
+                    value: "http://",
+                },
+            ),
+            (
+                "ENCLAVE_ORIGIN",
+                Some("http://auth.agent.openedu4u.com"),
+                ConfigError::ForbiddenInProduction {
+                    var: "ENCLAVE_ORIGIN",
+                    value: "http://",
+                },
+            ),
+            (
+                "TRUSTED_PROXIES",
+                None,
+                ConfigError::Missing("TRUSTED_PROXIES"),
+            ),
+            (
+                "TRUSTED_PROXIES",
+                Some("   "),
+                ConfigError::Missing("TRUSTED_PROXIES"),
+            ),
+            (
+                "ALLOW_LOOPBACK_PUSH_FOR_TESTS",
+                Some("true"),
+                ConfigError::ForbiddenInProduction {
+                    var: "ALLOW_LOOPBACK_PUSH_FOR_TESTS",
+                    value: "true",
+                },
+            ),
+        ];
+
+        for (key, override_val, expected) in cases {
+            let err = Config::from_lookup(|name| {
+                if name == *key {
+                    return override_val.map(str::to_owned);
+                }
+                base.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+            .unwrap_err();
+            assert_eq!(&err, expected, "case {key}={override_val:?}");
+            assert!(
+                err.to_string().contains(key),
+                "error must name {key}: {err}"
+            );
+        }
     }
 }
