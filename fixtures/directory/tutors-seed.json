@@ -1,0 +1,262 @@
+[
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000001",
+    "card_mode": "hosted",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_b_academic",
+      "supported_tracks": ["business_conversation", "presentation"],
+      "supported_age_bands": ["adult_exec"],
+      "modality": "online",
+      "district_band": "gangnam_seocho",
+      "fee_band": { "min_won": 80000, "max_won": 100000 },
+      "availability_density": "wide",
+      "open_edu_affiliated": true,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000002",
+    "card_mode": "federated_a2a",
+    "agent_card_url": "https://tutor-02.example.invalid/.well-known/agent-card.json",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_b_academic",
+      "supported_tracks": ["business_conversation", "toeic_speaking"],
+      "supported_age_bands": ["adult_exec"],
+      "modality": "hybrid",
+      "district_band": "gangnam_seocho",
+      "fee_band": { "min_won": 80000, "max_won": 100000 },
+      "availability_density": "open",
+      "open_edu_affiliated": false,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000003",
+    "card_mode": "hosted",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_a_warm",
+      "supported_tracks": ["fluency_first", "opic"],
+      "supported_age_bands": ["adult_exec", "high"],
+      "modality": "online",
+      "district_band": "online_only",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "availability_density": "wide",
+      "open_edu_affiliated": true,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000004",
+    "card_mode": "federated_a2a",
+    "agent_card_url": "https://tutor-04.example.invalid/.well-known/agent-card.json",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_a_warm",
+      "supported_tracks": ["fluency_first", "balanced"],
+      "supported_age_bands": ["elem_lower", "elem_upper", "middle"],
+      "modality": "online",
+      "district_band": "yongsan_mapo",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "availability_density": "open",
+      "open_edu_affiliated": false,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000005",
+    "card_mode": "hosted",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_c_mentoring",
+      "supported_tracks": ["balanced", "fluency_first"],
+      "supported_age_bands": ["elem_upper", "middle", "high"],
+      "modality": "hybrid",
+      "district_band": "gangnam_seocho",
+      "fee_band": { "min_won": 80000, "max_won": 100000 },
+      "availability_density": "moderate",
+      "open_edu_affiliated": true,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000006",
+    "card_mode": "hosted",
+    "verification_badge": "self_declared",
+    "card": {
+      "tutor_archetype": "type_c_mentoring",
+      "supported_tracks": ["business_conversation", "opic"],
+      "supported_age_bands": ["adult_exec"],
+      "modality": "online",
+      "district_band": "jongno_jung",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "availability_density": "open",
+      "open_edu_affiliated": false,
+      "verification_checked": []
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000007",
+    "card_mode": "hosted",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_b_academic",
+      "supported_tracks": ["daechi_level_test", "academic_learner"],
+      "supported_age_bands": ["elem_upper", "middle", "high"],
+      "modality": "in_person",
+      "district_band": "gangnam_seocho",
+      "fee_band": { "min_won": 100000, "max_won": 120000 },
+      "availability_density": "moderate",
+      "open_edu_affiliated": true,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000008",
+    "card_mode": "federated_a2a",
+    "agent_card_url": "https://tutor-08.example.invalid/.well-known/agent-card.json",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_b_academic",
+      "supported_tracks": ["academic_learner", "daechi_level_test"],
+      "supported_age_bands": ["middle", "high"],
+      "modality": "hybrid",
+      "district_band": "mokdong_yangcheon",
+      "fee_band": { "min_won": 80000, "max_won": 100000 },
+      "availability_density": "open",
+      "open_edu_affiliated": false,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000009",
+    "card_mode": "hosted",
+    "verification_badge": "self_declared",
+    "card": {
+      "tutor_archetype": "type_a_warm",
+      "supported_tracks": ["fluency_first", "balanced"],
+      "supported_age_bands": ["elem_lower", "elem_upper"],
+      "modality": "in_person",
+      "district_band": "songpa_gangdong",
+      "fee_band": { "min_won": 40000, "max_won": 60000 },
+      "availability_density": "wide",
+      "open_edu_affiliated": true,
+      "verification_checked": []
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000010",
+    "card_mode": "hosted",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_c_mentoring",
+      "supported_tracks": ["presentation", "business_conversation"],
+      "supported_age_bands": ["adult_exec"],
+      "modality": "hybrid",
+      "district_band": "bundang_pangyo",
+      "fee_band": { "min_won": 100000, "max_won": 120000 },
+      "availability_density": "open",
+      "open_edu_affiliated": true,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000011",
+    "card_mode": "hosted",
+    "verification_badge": "self_declared",
+    "card": {
+      "tutor_archetype": "type_b_academic",
+      "supported_tracks": ["toeic_speaking", "opic"],
+      "supported_age_bands": ["adult_exec", "high"],
+      "modality": "online",
+      "district_band": "online_only",
+      "fee_band": { "min_won": 40000, "max_won": 60000 },
+      "availability_density": "limited",
+      "open_edu_affiliated": false,
+      "verification_checked": []
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000012",
+    "card_mode": "federated_a2a",
+    "agent_card_url": "https://tutor-12.example.invalid/.well-known/agent-card.json",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_a_warm",
+      "supported_tracks": ["opic", "business_conversation"],
+      "supported_age_bands": ["adult_exec"],
+      "modality": "online",
+      "district_band": "seoul_other",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "availability_density": "moderate",
+      "open_edu_affiliated": false,
+      "verification_checked": ["identity"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000013",
+    "card_mode": "hosted",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_c_mentoring",
+      "supported_tracks": ["academic_learner", "balanced"],
+      "supported_age_bands": ["middle", "high"],
+      "modality": "in_person",
+      "district_band": "nowon_junggye",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "availability_density": "open",
+      "open_edu_affiliated": true,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000014",
+    "card_mode": "hosted",
+    "verification_badge": "self_declared",
+    "card": {
+      "tutor_archetype": "type_a_warm",
+      "supported_tracks": ["fluency_first", "toeic_speaking"],
+      "supported_age_bands": ["adult_exec"],
+      "modality": "online",
+      "district_band": "gyeonggi_incheon",
+      "fee_band": { "min_won": 40000, "max_won": 60000 },
+      "availability_density": "moderate",
+      "open_edu_affiliated": false,
+      "verification_checked": []
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000015",
+    "card_mode": "hosted",
+    "verification_badge": "verified",
+    "card": {
+      "tutor_archetype": "type_b_academic",
+      "supported_tracks": ["presentation", "toeic_speaking"],
+      "supported_age_bands": ["adult_exec"],
+      "modality": "in_person",
+      "district_band": "jongno_jung",
+      "fee_band": { "min_won": 100000, "max_won": 120000 },
+      "availability_density": "limited",
+      "open_edu_affiliated": true,
+      "verification_checked": ["identity", "business_registration"]
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000016",
+    "card_mode": "hosted",
+    "verification_badge": "self_declared",
+    "card": {
+      "tutor_archetype": "type_c_mentoring",
+      "supported_tracks": ["fluency_first", "business_conversation"],
+      "supported_age_bands": ["adult_exec", "high"],
+      "modality": "hybrid",
+      "district_band": "yongsan_mapo",
+      "fee_band": { "min_won": 80000, "max_won": 100000 },
+      "availability_density": "wide",
+      "open_edu_affiliated": false,
+      "verification_checked": []
+    }
+  }
+]
