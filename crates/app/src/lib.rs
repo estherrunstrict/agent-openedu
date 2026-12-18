@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod directory;
 pub mod http;
 
 use sqlx::PgPool;

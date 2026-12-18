@@ -30,6 +30,11 @@ enum Command {
     Migrate,
     /// Evaluate a seeker-tutor pair fixture or project a public tutor card.
     Engine(cli::engine::EngineArgs),
+    /// Manage and search the anonymous banded tutor directory.
+    Directory {
+        #[command(subcommand)]
+        command: cli::directory::DirectoryCommand,
+    },
     /// Run performance benchmarks.
     Bench {
         #[command(subcommand)]
@@ -43,6 +48,16 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::Engine(args) => return cli::engine::run(&args),
         Command::Bench { target } => return cli::bench::run(&target),
+        Command::Directory { command } => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(run_directory(&config, command).await)
+        }
         Command::Serve { host, port } => {
             let config = match Config::from_env() {
                 Ok(config) => config,
@@ -129,4 +144,17 @@ async fn migrate(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let applied = app::migrate(&pool).await?;
     eprintln!("tutor-agent: {applied} migrations applied");
     Ok(())
+}
+
+async fn run_directory(
+    config: &Config,
+    command: cli::directory::DirectoryCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&config.database_url)
+        .await?;
+    let result = cli::directory::run(pool.clone(), command).await;
+    pool.close().await;
+    result
 }
