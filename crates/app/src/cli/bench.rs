@@ -24,6 +24,12 @@ pub enum BenchTarget {
         #[arg(long, default_value_t = 10_000)]
         iterations: usize,
     },
+    /// Measure second-submit room latency on Postgres. Needs DATABASE_URL.
+    Room {
+        /// Number of rooms to evaluate.
+        #[arg(long, default_value_t = 500)]
+        rooms: usize,
+    },
 }
 
 pub fn run(target: &BenchTarget) -> ExitCode {
@@ -38,6 +44,10 @@ pub fn run(target: &BenchTarget) -> ExitCode {
                 .or(fixture_flag.as_ref())
                 .map_or_else(|| PathBuf::from(DEFAULT_FIXTURE), PathBuf::clone);
             bench_engine(&path, *iterations)
+        }
+        BenchTarget::Room { .. } => {
+            eprintln!("tutor-agent bench room: database benchmark runs asynchronously from main");
+            ExitCode::FAILURE
         }
     }
 }

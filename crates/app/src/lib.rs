@@ -5,6 +5,7 @@ pub mod config;
 pub mod directory;
 pub mod enclave;
 pub mod http;
+pub mod rooms;
 
 use sqlx::PgPool;
 use sqlx::migrate::{MigrateError, Migrator};

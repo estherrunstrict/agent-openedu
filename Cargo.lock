@@ -108,6 +108,7 @@ dependencies = [
 name = "app"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "axum",
  "clap",
  "enclave",
@@ -126,6 +127,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -37,6 +37,8 @@ enum Command {
         #[command(subcommand)]
         command: cli::directory::DirectoryCommand,
     },
+    /// Manage blind match rooms in Postgres.
+    Room(cli::room::RoomArgs),
     /// Run performance benchmarks.
     Bench {
         #[command(subcommand)]
@@ -48,9 +50,21 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Engine(args) => return cli::engine::run(&args),
-        Command::Enclave(args) => return report_result(cli::enclave::run(args).await),
-        Command::Bench { target } => return cli::bench::run(&target),
+        Command::Engine(args) => cli::engine::run(&args),
+        Command::Enclave(args) => report_result(cli::enclave::run(args).await),
+        Command::Bench {
+            target: cli::bench::BenchTarget::Room { rooms },
+        } => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(cli::room::bench(&config, rooms).await)
+        }
+        Command::Bench { target } => cli::bench::run(&target),
         Command::Directory { command } => {
             let config = match Config::from_env() {
                 Ok(config) => config,
@@ -60,6 +74,16 @@ async fn main() -> ExitCode {
                 }
             };
             report_result(run_directory(&config, command).await)
+        }
+        Command::Room(args) => {
+            let config = match Config::from_env() {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("tutor-agent: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            report_result(cli::room::run(&config, args).await)
         }
         Command::Serve { host, port } => {
             let config = match Config::from_env() {
