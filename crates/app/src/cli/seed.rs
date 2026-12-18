@@ -45,8 +45,15 @@ pub struct SeedRoom {
     pub outcome: SeedOutcome,
 }
 
-fn hours(h: f64) -> Duration {
-    Duration::seconds_f64(h * 3600.0)
+const MAX_SEED_HOURS: f64 = 100_000.0;
+
+fn parse_hours(h: f64, flag: &str) -> Result<Duration, String> {
+    if !h.is_finite() || h < 0.0 || h > MAX_SEED_HOURS {
+        return Err(format!(
+            "{flag} must be a finite number between 0 and {MAX_SEED_HOURS}"
+        ));
+    }
+    Ok(Duration::seconds_f64(h * 3600.0))
 }
 
 impl SeedArgs {
@@ -62,20 +69,20 @@ impl SeedArgs {
             }
             return Ok((0..self.count).map(|i| mixed(i, now)).collect());
         }
-        let ago = self.created_hours_ago.map_or_else(
-            || match self.connected_after_hours {
-                Some(gap) => hours(gap.max(0.0)) + Duration::hours(1),
+        let connected_gap = self
+            .connected_after_hours
+            .map(|h| parse_hours(h, "--connected-after-hours"))
+            .transpose()?;
+        let ago = match self.created_hours_ago {
+            Some(h) => parse_hours(h, "--created-hours-ago")?,
+            None => match connected_gap {
+                Some(gap) => gap + Duration::hours(1),
                 None if self.expired => ROOM_TTL + Duration::days(1),
                 None => Duration::days(2),
             },
-            hours,
-        );
-        if ago.is_negative() {
-            return Err("--created-hours-ago cannot be negative".into());
-        }
-        let outcome = if let Some(gap_h) = self.connected_after_hours {
-            let gap = hours(gap_h);
-            if gap.is_negative() || gap > ago {
+        };
+        let outcome = if let Some(gap) = connected_gap {
+            if gap > ago {
                 return Err(
                     "--connected-after-hours must be between 0 and --created-hours-ago".into(),
                 );
@@ -325,4 +332,41 @@ pub async fn run(config: &Config, args: SeedArgs) -> Result<(), Box<dyn std::err
     println!("seeded {} rooms", ids.len());
     pool.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_finite_and_out_of_range_hour_flags() {
+        let now = OffsetDateTime::now_utc();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e12] {
+            let args_created = SeedArgs {
+                count: 1,
+                created_hours_ago: Some(bad),
+                connected_after_hours: None,
+                pending: true,
+                expired: false,
+                declined: false,
+            };
+            assert!(
+                args_created.build_rooms(now).is_err(),
+                "expected error for created_hours_ago={bad}"
+            );
+
+            let args_connected = SeedArgs {
+                count: 1,
+                created_hours_ago: None,
+                connected_after_hours: Some(bad),
+                pending: false,
+                expired: false,
+                declined: false,
+            };
+            assert!(
+                args_connected.build_rooms(now).is_err(),
+                "expected error for connected_after_hours={bad}"
+            );
+        }
+    }
 }

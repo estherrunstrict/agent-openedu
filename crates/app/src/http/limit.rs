@@ -13,6 +13,8 @@ use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::agent::a2a_handlers::extract_skill_from_message_params;
 use crate::agent::oauth::OAuthStore;
@@ -537,8 +539,47 @@ impl RateLimiter {
 
 #[derive(Clone)]
 pub struct AgentLimitState {
+    pub pool: PgPool,
     pub oauth: OAuthStore,
     pub limiter: Arc<RateLimiter>,
+    pub enclave_configured: bool,
+    pub enclave_origin: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AgentAction {
+    Other,
+    OpenMatchRoom,
+    RequestHumanConsent {
+        room_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+    },
+}
+
+struct EnclavePermitGuard {
+    limiter: Arc<RateLimiter>,
+    permit: Option<EnclavePermit>,
+}
+
+impl EnclavePermitGuard {
+    fn new(limiter: Arc<RateLimiter>, permit: EnclavePermit) -> Self {
+        Self {
+            limiter,
+            permit: Some(permit),
+        }
+    }
+
+    fn commit(&mut self) {
+        self.permit = None;
+    }
+}
+
+impl Drop for EnclavePermitGuard {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.limiter.release_enclave_session(permit);
+        }
+    }
 }
 
 pub async fn agent_rate_limit_middleware(
@@ -588,44 +629,168 @@ pub async fn agent_rate_limit_middleware(
         }
     };
 
-    if client_id.is_some()
-        && is_room_create_request(route, &bytes)
-        && let Err(hit) = guard.limiter.check_room_create(ip, client_id.as_deref())
-    {
-        return api_limit_response(route, hit);
+    let mut enclave_permit = None;
+    if client_id.is_some() {
+        match classify_agent_request(route, &bytes) {
+            AgentAction::OpenMatchRoom => {
+                if let Err(hit) = guard.limiter.check_room_create(ip, client_id.as_deref()) {
+                    return api_limit_response(route, hit);
+                }
+            }
+            AgentAction::RequestHumanConsent { room_id, task_id }
+                if guard.enclave_configured
+                    && is_verified_room(&guard.pool, room_id, task_id).await =>
+            {
+                match guard.limiter.acquire_enclave_session(ip) {
+                    Ok(permit) => {
+                        enclave_permit =
+                            Some(EnclavePermitGuard::new(Arc::clone(&guard.limiter), permit));
+                    }
+                    Err(hit) => return api_limit_response(route, hit),
+                }
+            }
+            AgentAction::RequestHumanConsent { .. } | AgentAction::Other => {}
+        }
     }
 
     let rebuilt = Request::from_parts(parts, Body::from(bytes));
-    next.run(rebuilt).await
+    let response = next.run(rebuilt).await;
+
+    let Some(mut permit_guard) = enclave_permit else {
+        return response;
+    };
+
+    if !response.status().is_success() {
+        return response;
+    }
+
+    let (resp_parts, resp_body) = response.into_parts();
+    let Ok(resp_bytes) = axum::body::to_bytes(resp_body, AGENT_BODY_LIMIT).await else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "response_read_failed" })),
+        )
+            .into_response();
+    };
+    if response_contains_enclave_url(route, &resp_bytes, &guard.enclave_origin) {
+        permit_guard.commit();
+    }
+    Response::from_parts(resp_parts, Body::from(resp_bytes))
 }
 
-fn is_room_create_request(route: &str, body: &[u8]) -> bool {
+fn parse_uuid_field(args: &Value, key: &str) -> Option<Uuid> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+}
+
+fn classify_agent_request(route: &str, body: &[u8]) -> AgentAction {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        return false;
+        return AgentAction::Other;
     };
     let Some(method) = val.get("method").and_then(Value::as_str) else {
-        return false;
+        return AgentAction::Other;
     };
     let params = val.get("params").unwrap_or(&Value::Null);
     match route {
         "/mcp" => {
-            method == "tools/call"
-                && params.get("name").and_then(Value::as_str) == Some("open_match_room")
+            if method != "tools/call" {
+                return AgentAction::Other;
+            }
+            match params.get("name").and_then(Value::as_str) {
+                Some("open_match_room") => AgentAction::OpenMatchRoom,
+                Some("request_human_consent") => {
+                    let args = params.get("arguments").unwrap_or(&Value::Null);
+                    AgentAction::RequestHumanConsent {
+                        room_id: parse_uuid_field(args, "room_id"),
+                        task_id: parse_uuid_field(args, "task_id"),
+                    }
+                }
+                _ => AgentAction::Other,
+            }
         }
         "/a2a" => {
             if !matches!(method, "message/send" | "message/stream") {
-                return false;
+                return AgentAction::Other;
             }
             match extract_skill_from_message_params(params) {
-                Ok((skill, _)) if skill == "open_match_room" => true,
+                Ok((skill, _)) if skill == "open_match_room" => AgentAction::OpenMatchRoom,
                 Ok((skill, args))
                     if skill == "negotiate_match_room"
                         && args.get("action").and_then(Value::as_str) == Some("open") =>
                 {
-                    true
+                    AgentAction::OpenMatchRoom
                 }
-                _ => false,
+                Ok((skill, args))
+                    if matches!(
+                        skill.as_str(),
+                        "request_human_consent" | "verify_and_handoff"
+                    ) =>
+                {
+                    AgentAction::RequestHumanConsent {
+                        room_id: parse_uuid_field(&args, "room_id"),
+                        task_id: parse_uuid_field(&args, "task_id"),
+                    }
+                }
+                _ => AgentAction::Other,
             }
+        }
+        _ => AgentAction::Other,
+    }
+}
+
+async fn is_verified_room(pool: &PgPool, room_id: Option<Uuid>, task_id: Option<Uuid>) -> bool {
+    if room_id.is_none() && task_id.is_none() {
+        return false;
+    }
+    sqlx::query_scalar::<_, bool>(
+        "SELECT base_level = 'VERIFIED'
+         FROM match_rooms
+         WHERE id = CASE
+             WHEN $2::uuid IS NOT NULL THEN (SELECT room_id FROM a2a_tasks WHERE id = $2)
+             ELSE $1::uuid
+         END",
+    )
+    .bind(room_id)
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+fn response_contains_enclave_url(route: &str, body: &[u8], enclave_origin: &str) -> bool {
+    let prefix = format!("{}/s/", enclave_origin.trim_end_matches('/'));
+    match route {
+        "/mcp" => serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|val| {
+                val.pointer("/result/structuredContent/enclave_handoff_url")
+                    .and_then(Value::as_str)
+                    .map(|url| url.starts_with(&prefix))
+            })
+            .unwrap_or(false),
+        "/a2a" => {
+            if let Ok(val) = serde_json::from_slice::<Value>(body) {
+                return val
+                    .pointer("/result/status/handoffUrl")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| url.starts_with(&prefix));
+            }
+            let Ok(text) = std::str::from_utf8(body) else {
+                return false;
+            };
+            text.lines().any(|line| {
+                line.strip_prefix("data:")
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok())
+                    .and_then(|val| {
+                        val.pointer("/result/status/handoffUrl")
+                            .and_then(Value::as_str)
+                            .map(|url| url.starts_with(&prefix))
+                    })
+                    .unwrap_or(false)
+            })
         }
         _ => false,
     }
@@ -797,17 +962,126 @@ mod tests {
     }
 
     #[test]
-    fn detects_open_match_room_over_mcp_and_a2a() {
+    fn classifies_room_create_and_human_consent_over_mcp_and_a2a() {
+        let room_id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+
         let mcp = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_match_room","arguments":{}}}"#;
         let mcp_other = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_tutors","arguments":{}}}"#;
-        assert!(is_room_create_request("/mcp", mcp));
-        assert!(!is_room_create_request("/mcp", mcp_other));
+        let mcp_consent = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "request_human_consent",
+                "arguments": { "room_id": room_id }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_agent_request("/mcp", mcp),
+            AgentAction::OpenMatchRoom
+        );
+        assert_eq!(
+            classify_agent_request("/mcp", mcp_other),
+            AgentAction::Other
+        );
+        assert_eq!(
+            classify_agent_request("/mcp", &mcp_consent),
+            AgentAction::RequestHumanConsent {
+                room_id: Some(room_id),
+                task_id: None,
+            }
+        );
 
         let a2a = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[{"kind":"data","data":{"skill":"open_match_room","arguments":{}}}]}}}"#;
         let a2a_neg = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[{"kind":"data","data":{"skill":"negotiate_match_room","arguments":{"action":"open"}}}]}}}"#;
         let a2a_other = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[{"kind":"data","data":{"skill":"search_tutors","arguments":{}}}]}}}"#;
-        assert!(is_room_create_request("/a2a", a2a));
-        assert!(is_room_create_request("/a2a", a2a_neg));
-        assert!(!is_room_create_request("/a2a", a2a_other));
+        let a2a_consent = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "message/send",
+            "params": {
+                "skill": "request_human_consent",
+                "arguments": { "task_id": task_id }
+            }
+        }))
+        .unwrap();
+        let a2a_handoff_stream = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "message/stream",
+            "params": {
+                "message": {
+                    "parts": [{
+                        "kind": "data",
+                        "data": {
+                            "skill": "verify_and_handoff",
+                            "arguments": { "room_id": room_id, "task_id": task_id }
+                        }
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            classify_agent_request("/a2a", a2a),
+            AgentAction::OpenMatchRoom
+        );
+        assert_eq!(
+            classify_agent_request("/a2a", a2a_neg),
+            AgentAction::OpenMatchRoom
+        );
+        assert_eq!(
+            classify_agent_request("/a2a", a2a_other),
+            AgentAction::Other
+        );
+        assert_eq!(
+            classify_agent_request("/a2a", &a2a_consent),
+            AgentAction::RequestHumanConsent {
+                room_id: None,
+                task_id: Some(task_id),
+            }
+        );
+        assert_eq!(
+            classify_agent_request("/a2a", &a2a_handoff_stream),
+            AgentAction::RequestHumanConsent {
+                room_id: Some(room_id),
+                task_id: Some(task_id),
+            }
+        );
+
+        let mcp_enclave = br#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"enclave_handoff_url":"https://auth.agent.openedu4u.com/s/abcd"}}}"#;
+        let mcp_fallback = br#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"enclave_handoff_url":null}}}"#;
+        assert!(response_contains_enclave_url(
+            "/mcp",
+            mcp_enclave,
+            "https://auth.agent.openedu4u.com"
+        ));
+        assert!(!response_contains_enclave_url(
+            "/mcp",
+            mcp_fallback,
+            "https://auth.agent.openedu4u.com"
+        ));
+
+        let a2a_enclave = br#"{"jsonrpc":"2.0","id":1,"result":{"status":{"handoffUrl":"https://auth.agent.openedu4u.com/s/abcd"}}}"#;
+        let a2a_sse_enclave = b"event: task.status\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"status\":{\"handoffUrl\":\"https://auth.agent.openedu4u.com/s/abcd\"}}}\n\n";
+        let a2a_fallback = br#"{"jsonrpc":"2.0","id":1,"result":{"status":{"handoffUrl":"https://agent.openedu4u.com/r/tok"}}}"#;
+        assert!(response_contains_enclave_url(
+            "/a2a",
+            a2a_enclave,
+            "https://auth.agent.openedu4u.com"
+        ));
+        assert!(response_contains_enclave_url(
+            "/a2a",
+            a2a_sse_enclave,
+            "https://auth.agent.openedu4u.com"
+        ));
+        assert!(!response_contains_enclave_url(
+            "/a2a",
+            a2a_fallback,
+            "https://auth.agent.openedu4u.com"
+        ));
     }
 }

@@ -110,8 +110,11 @@ pub fn router_with_hardening(
 
 fn api_router(state: AgentState, rate_limiter: Arc<RateLimiter>) -> Router {
     let limit_state = AgentLimitState {
+        pool: state.pool.clone(),
         oauth: state.oauth.clone(),
         limiter: rate_limiter,
+        enclave_configured: state.a2a.enclave.is_some(),
+        enclave_origin: state.a2a.enclave_origin.clone(),
     };
     let agent_rpc = Router::new()
         .route("/a2a", post(a2a::rpc_handler))

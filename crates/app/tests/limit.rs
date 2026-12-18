@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -286,6 +287,13 @@ fn open_room_mcp(tutor_id: Uuid, id: usize) -> Value {
 }
 
 async fn start_mock_enclave() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let (addr, task, _) = start_mock_enclave_with_toggle().await;
+    (addr, task)
+}
+
+async fn start_mock_enclave_with_toggle()
+-> (SocketAddr, tokio::task::JoinHandle<()>, Arc<AtomicBool>) {
+    let fail_sessions = Arc::new(AtomicBool::new(false));
     let keys = Arc::new(KeyRing::single(EnclaveKeys::ephemeral()));
     let sessions = Arc::new(SessionStore::new(
         Arc::new(FakeProvider::new()),
@@ -293,30 +301,40 @@ async fn start_mock_enclave() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let fail_flag = Arc::clone(&fail_sessions);
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let keys = Arc::clone(&keys);
             let sessions = Arc::clone(&sessions);
+            let fail_flag = Arc::clone(&fail_flag);
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let keys = Arc::clone(&keys);
                     let sessions = Arc::clone(&sessions);
+                    let fail_flag = Arc::clone(&fail_flag);
                     async move {
                         let method = req.method().clone();
                         let path = req.uri().path().to_owned();
                         let query = req.uri().query().map(str::to_owned);
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let now = UnixSeconds::now();
-                        let (status, payload) =
-                            if method == Method::GET && path == "/v1/attestation" {
-                                let nonce = query
-                                    .as_deref()
-                                    .and_then(|q| q.strip_prefix("nonce="))
-                                    .and_then(AttestationNonce::parse_hex)
-                                    .unwrap();
-                                let doc = keys.active().attest_local(&nonce, now);
-                                (StatusCode::OK, serde_json::to_vec(&doc).unwrap())
-                            } else if method == Method::POST && path == "/v1/sessions" {
+                        let (status, payload) = if method == Method::GET
+                            && path == "/v1/attestation"
+                        {
+                            let nonce = query
+                                .as_deref()
+                                .and_then(|q| q.strip_prefix("nonce="))
+                                .and_then(AttestationNonce::parse_hex)
+                                .unwrap();
+                            let doc = keys.active().attest_local(&nonce, now);
+                            (StatusCode::OK, serde_json::to_vec(&doc).unwrap())
+                        } else if method == Method::POST && path == "/v1/sessions" {
+                            if fail_flag.load(Ordering::Relaxed) {
+                                (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    serde_json::to_vec(&json!({ "error": "unavailable" })).unwrap(),
+                                )
+                            } else {
                                 let v: Value = serde_json::from_slice(&body).unwrap();
                                 let spec = SessionSpec {
                                     room_id: serde_json::from_value(v["room_id"].clone()).unwrap(),
@@ -335,12 +353,13 @@ async fn start_mock_enclave() -> (SocketAddr, tokio::task::JoinHandle<()>) {
                                     )
                                     .unwrap(),
                                 )
-                            } else {
-                                (
-                                    StatusCode::NOT_FOUND,
-                                    serde_json::to_vec(&json!({ "error": "not_found" })).unwrap(),
-                                )
-                            };
+                            }
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                serde_json::to_vec(&json!({ "error": "not_found" })).unwrap(),
+                            )
+                        };
                         Ok::<_, std::convert::Infallible>(
                             Response::builder()
                                 .status(status)
@@ -356,7 +375,7 @@ async fn start_mock_enclave() -> (SocketAddr, tokio::task::JoinHandle<()>) {
             });
         }
     });
-    (addr, task)
+    (addr, task, fail_sessions)
 }
 
 async fn setup_agreed_room(pool: &PgPool, level: VerificationLevel) -> app::rooms::Invite {
@@ -691,6 +710,519 @@ async fn burst_cap_and_enclave_daily_cap_enforce_limits_and_redirect_browser(poo
     );
 }
 
+async fn open_and_agree_agent_room(
+    srv: &TestServer,
+    pool: &PgPool,
+    seeker_tok: &str,
+    tutor_id: Uuid,
+    level: VerificationLevel,
+) -> (Uuid, Uuid, String, String) {
+    let level_str = level.to_string();
+    let (status, _, body) = srv
+        .post_json(
+            "/a2a",
+            Some(seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "open",
+                "method": "message/send",
+                "params": {
+                    "skill": "open_match_room",
+                    "arguments": {
+                        "tutor_id": tutor_id,
+                        "verification_level": level_str
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "open_match_room failed: {body}");
+    let invite_data = &body["result"]["artifacts"][0]["parts"][0]["data"];
+    let room_id = Uuid::parse_str(invite_data["room_id"].as_str().unwrap()).unwrap();
+    let task_id = Uuid::parse_str(invite_data["task_id"].as_str().unwrap()).unwrap();
+    let room_key_hex = invite_data["room_key"].as_str().unwrap().to_owned();
+    let seeker_part_hex = invite_data["participant_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tutor_part_hex = invite_data["tutor_token"].as_str().unwrap().to_owned();
+
+    let key = app::rooms::RoomKey::parse(&room_key_hex).unwrap();
+    let seeker_part = app::rooms::ParticipantToken::parse(&seeker_part_hex).unwrap();
+    let tutor_part = app::rooms::ParticipantToken::parse(&tutor_part_hex).unwrap();
+
+    let store = RoomStore::new(pool.clone(), Arc::new(EngineCompute::new()));
+    let checks = match &level {
+        VerificationLevel::SelfDeclared => CredentialChecks::NONE,
+        VerificationLevel::Verified(set) => CredentialChecks {
+            identity: if set.contains(&CheckKind::Identity) {
+                CheckStatus::Clear
+            } else {
+                CheckStatus::NotChecked
+            },
+            business_registration: CheckStatus::NotChecked,
+            personal_tutor_registration: CheckStatus::NotChecked,
+        },
+    };
+    let seeker = Submission::seeker(
+        level.clone(),
+        SeekerInput::new(SeekerConstraints {
+            max_budget_won: Won::new(80_000).unwrap(),
+            learner_profile: LearnerProfile {
+                anxiety_band: AnxietyBand::Moderate,
+                wtc_band: WtcBand::Moderate,
+                dimensions: DimensionScores {
+                    logical: DimensionScore::new(4).unwrap(),
+                    creative: DimensionScore::new(3).unwrap(),
+                    inquiry: DimensionScore::new(4).unwrap(),
+                    resilience: DimensionScore::new(4).unwrap(),
+                    expression: DimensionScore::new(3).unwrap(),
+                },
+                archetype: LearnerArchetype::CautiousParticipant,
+            },
+            goal_track: GoalTrack::BusinessConversation,
+            slot_mask: SlotMask::from_slots(&[18, 19, 20]).unwrap(),
+            modality: Modality::Online,
+            district_band: DistrictBand::GangnamSeocho,
+            age_band: AgeBand::AdultExec,
+            credential_checks: checks,
+        }),
+    );
+    let tutor = Submission::tutor(
+        level,
+        TutorInput::new(TutorConstraints {
+            min_floor_won: Won::new(60_000).unwrap(),
+            tutor_archetype: TutorArchetype::TypeCMentoring,
+            supported_tracks: vec![GoalTrack::BusinessConversation],
+            supported_age_bands: vec![AgeBand::AdultExec],
+            slot_mask: SlotMask::from_slots(&[18, 19, 20]).unwrap(),
+            modality: Modality::Online,
+            district_band: DistrictBand::GangnamSeocho,
+            open_edu_affiliated: true,
+            credential_checks: checks,
+        }),
+    );
+    store
+        .submit(
+            app::rooms::RoomId(room_id),
+            Side::Seeker,
+            &seeker_part,
+            &key,
+            &seeker,
+        )
+        .await
+        .unwrap();
+    store
+        .submit(
+            app::rooms::RoomId(room_id),
+            Side::Tutor,
+            &tutor_part,
+            &key,
+            &tutor,
+        )
+        .await
+        .unwrap();
+    store
+        .propose(
+            app::rooms::RoomId(room_id),
+            Side::Seeker,
+            &seeker_part,
+            ProposalTerms {
+                slot_index: 19,
+                duration_minutes: 50,
+                modality: Modality::Online,
+                fee_band: FeeBand {
+                    min_won: Won::new(60_000).unwrap(),
+                    max_won: Won::new(80_000).unwrap(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .accept(app::rooms::RoomId(room_id), Side::Tutor, &tutor_part)
+        .await
+        .unwrap();
+
+    (room_id, task_id, seeker_part_hex, room_key_hex)
+}
+
+#[sqlx::test(migrator = "app::MIGRATOR")]
+async fn agent_consent_enforces_enclave_daily_and_per_ip_caps_and_spares_self_declared(
+    pool: PgPool,
+) {
+    let logs = global_log_buf();
+    logs.clear();
+
+    let (enclave_addr, _enclave_task, fail_sessions) = start_mock_enclave_with_toggle().await;
+    let enclave_client = Arc::new(
+        HttpEnclave::connect(
+            &EnclaveConfig {
+                url: format!("http://{enclave_addr}"),
+                attestation: AttestationPolicy::Local,
+            },
+            AppEnv::Development,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let daily_limiter = Arc::new(RateLimiter::new(2));
+    let srv = TestServer::start(
+        pool.clone(),
+        TrustedProxies::empty(),
+        daily_limiter,
+        Some(enclave_client.clone()),
+        None,
+    )
+    .await;
+
+    let (tutor_id, _, _) = srv.register_and_mint_token("tutor").await;
+    let (_, _, seeker_tok) = srv.register_and_mint_token("seeker").await;
+
+    let (verified_room, verified_task, verified_part, verified_key) = open_and_agree_agent_room(
+        &srv,
+        &pool,
+        &seeker_tok,
+        tutor_id,
+        VerificationLevel::verified([CheckKind::Identity]),
+    )
+    .await;
+    let (self_room, self_task, self_part, self_key) = open_and_agree_agent_room(
+        &srv,
+        &pool,
+        &seeker_tok,
+        tutor_id,
+        VerificationLevel::SelfDeclared,
+    )
+    .await;
+
+    let (bad_status, _, _) = srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "bad-tok",
+                "method": "message/send",
+                "params": {
+                    "skill": "request_human_consent",
+                    "arguments": {
+                        "task_id": verified_task,
+                        "participant_token": "00".repeat(32)
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_status, 403,
+        "invalid participant_token must fail without burning enclave cap"
+    );
+
+    let (a2a_ok_status, _, a2a_ok_body) = srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "c1",
+                "method": "message/send",
+                "params": {
+                    "skill": "request_human_consent",
+                    "arguments": {
+                        "task_id": verified_task,
+                        "participant_token": verified_part,
+                        "room_key": verified_key
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        a2a_ok_status, 200,
+        "first /a2a consent failed: {a2a_ok_body}"
+    );
+    assert!(
+        a2a_ok_body["result"]["status"]["handoffUrl"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1:4000/s/")),
+        "expected enclave URL, got: {a2a_ok_body}"
+    );
+
+    let (mcp_ok_status, _, mcp_ok_body) = srv
+        .post_json(
+            "/mcp",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "request_human_consent",
+                    "arguments": {
+                        "room_id": verified_room,
+                        "participant_token": verified_part,
+                        "room_key": verified_key
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        mcp_ok_status, 200,
+        "second /mcp consent failed: {mcp_ok_body}"
+    );
+    assert!(
+        mcp_ok_body["result"]["structuredContent"]["enclave_handoff_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1:4000/s/")),
+        "expected enclave URL on /mcp, got: {mcp_ok_body}"
+    );
+
+    let (a2a_cap_status, a2a_cap_headers, a2a_cap_body) = srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "c3",
+                "method": "message/send",
+                "params": {
+                    "skill": "verify_and_handoff",
+                    "arguments": {
+                        "task_id": verified_task,
+                        "participant_token": verified_part
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(a2a_cap_status, 429);
+    assert_eq!(a2a_cap_body["error"], "daily_cap_reached");
+    assert_eq!(a2a_cap_body["limit_url"], "/limited?kind=cap");
+    assert!(a2a_cap_headers.contains_key(header::RETRY_AFTER));
+
+    let (a2a_stream_status, _, a2a_stream_body) = srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "c3-stream",
+                "method": "message/stream",
+                "params": {
+                    "skill": "request_human_consent",
+                    "arguments": {
+                        "room_id": verified_room,
+                        "participant_token": verified_part
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(a2a_stream_status, 429);
+    assert_eq!(a2a_stream_body["error"], "daily_cap_reached");
+
+    let (mcp_cap_status, mcp_cap_headers, mcp_cap_body) = srv
+        .post_json(
+            "/mcp",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "request_human_consent",
+                    "arguments": {
+                        "room_id": verified_room,
+                        "participant_token": verified_part
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(mcp_cap_status, 429);
+    assert_eq!(mcp_cap_body["error"], "daily_cap_reached");
+    assert_eq!(mcp_cap_body["limit_url"], "/limited?kind=cap");
+    assert!(mcp_cap_headers.contains_key(header::RETRY_AFTER));
+
+    let (self_a2a_status, _, self_a2a_body) = srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "self-a2a",
+                "method": "message/send",
+                "params": {
+                    "skill": "request_human_consent",
+                    "arguments": {
+                        "task_id": self_task,
+                        "participant_token": self_part,
+                        "room_key": self_key
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        self_a2a_status, 200,
+        "SELF_DECLARED room over /a2a must stay unaffected by daily_cap_reached: {self_a2a_body}"
+    );
+
+    let (self_mcp_status, _, self_mcp_body) = srv
+        .post_json(
+            "/mcp",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "request_human_consent",
+                    "arguments": {
+                        "room_id": self_room,
+                        "participant_token": self_part,
+                        "room_key": self_key
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        self_mcp_status, 200,
+        "SELF_DECLARED room over /mcp must stay unaffected by daily_cap_reached: {self_mcp_body}"
+    );
+
+    let mut per_ip_cfg = RateLimitConfig::with_daily_cap(100);
+    per_ip_cfg.enclave_sessions_per_ip = 1;
+    let per_ip_srv = TestServer::start(
+        pool.clone(),
+        TrustedProxies::empty(),
+        Arc::new(RateLimiter::with_config(per_ip_cfg, Arc::new(Instant::now))),
+        Some(enclave_client.clone()),
+        None,
+    )
+    .await;
+
+    let (ip_ok_status, _, ip_ok_body) = per_ip_srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "ip-1",
+                "method": "message/send",
+                "params": {
+                    "skill": "request_human_consent",
+                    "arguments": {
+                        "task_id": verified_task,
+                        "participant_token": verified_part
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        ip_ok_status, 200,
+        "first per-IP enclave session failed: {ip_ok_body}"
+    );
+
+    let (ip_cap_status, _, ip_cap_body) = per_ip_srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "ip-2",
+                "method": "message/send",
+                "params": {
+                    "skill": "request_human_consent",
+                    "arguments": {
+                        "task_id": verified_task,
+                        "participant_token": verified_part
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(ip_cap_status, 429);
+    assert_eq!(ip_cap_body["error"], "rate_limited");
+    assert_eq!(ip_cap_body["limit_url"], "/limited?kind=session");
+
+    fail_sessions.store(true, Ordering::Relaxed);
+    let fallback_limiter = Arc::new(RateLimiter::new(1));
+    let fallback_srv = TestServer::start(
+        pool,
+        TrustedProxies::empty(),
+        Arc::clone(&fallback_limiter),
+        Some(enclave_client),
+        None,
+    )
+    .await;
+    let (fb_status, _, fb_body) = fallback_srv
+        .post_json(
+            "/a2a",
+            Some(&seeker_tok),
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "fallback-1",
+                "method": "message/send",
+                "params": {
+                    "skill": "request_human_consent",
+                    "arguments": {
+                        "task_id": verified_task,
+                        "participant_token": verified_part
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(fb_status, 200, "enclave fallback consent failed: {fb_body}");
+    assert!(
+        fb_body["result"]["status"]["handoffUrl"]
+            .as_str()
+            .is_some_and(|u| u.contains("/r/")),
+        "expected fallback /r/ URL when enclave is down, got: {fb_body}"
+    );
+    assert_eq!(
+        fallback_limiter.daily_cap_status().remaining,
+        1,
+        "enclave permit must be released when downstream falls back without an enclave URL"
+    );
+
+    let captured = logs.contents();
+    assert!(
+        captured.contains("rate limited route=/a2a"),
+        "expected /a2a rate-limit log, got: {captured}"
+    );
+    assert!(
+        captured.contains("rate limited route=/mcp"),
+        "expected /mcp rate-limit log, got: {captured}"
+    );
+    assert!(
+        !captured.contains("127.0.0.1"),
+        "IP leaked in log: {captured}"
+    );
+    assert!(
+        !captured.contains(&seeker_tok),
+        "token leaked in log: {captured}"
+    );
+}
+
 #[sqlx::test(migrator = "app::MIGRATOR")]
 async fn csrf_origin_guard_hsts_and_limited_page_work_end_to_end(pool: PgPool) {
     let invite = setup_agreed_room(&pool, VerificationLevel::SelfDeclared).await;
@@ -825,9 +1357,13 @@ fn production_fail_closed_cli_exits_nonzero_and_names_offending_env_var() {
     let guards: &[(&str, Option<&str>)] = &[
         ("PAYMENT_GATEWAY", Some("fake")),
         ("TOSS_SECRET_KEY", Some("test_sk_123")),
+        ("TOSS_SECRET_KEY", Some("TEST_sk_123")),
+        ("TOSS_CLIENT_KEY", Some("Test_ck_123")),
         ("ENCLAVE_ATTESTATION", Some("local")),
         ("PUBLIC_ORIGIN", None),
         ("PUBLIC_ORIGIN", Some("http://agent.openedu4u.com")),
+        ("ENCLAVE_ORIGIN", None),
+        ("ENCLAVE_ORIGIN", Some("")),
         ("ENCLAVE_ORIGIN", Some("http://auth.agent.openedu4u.com")),
         ("TRUSTED_PROXIES", None),
         ("TRUSTED_PROXIES", Some("")),

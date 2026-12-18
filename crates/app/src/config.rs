@@ -240,11 +240,11 @@ impl Config {
 
         let enclave_origin = match (parsed_enclave_origin, enclave.as_ref(), env) {
             (Some(origin), _, _) => origin,
-            (None, Some(_), AppEnv::Production) => {
+            (None, _, AppEnv::Production) => {
                 return Err(ConfigError::Missing("ENCLAVE_ORIGIN"));
             }
             (None, Some(cfg), AppEnv::Development) => cfg.url.trim_end_matches('/').to_owned(),
-            (None, None, _) => DEFAULT_ENCLAVE_ORIGIN.to_owned(),
+            (None, None, AppEnv::Development) => DEFAULT_ENCLAVE_ORIGIN.to_owned(),
         };
 
         let payment = parse_payment_setup(
@@ -353,13 +353,13 @@ fn parse_toss_config(
         .unwrap_or_else(|| DEFAULT_TOSS_API_BASE.to_owned());
 
     if env == AppEnv::Production {
-        if secret.starts_with("test_") {
+        if secret.to_ascii_lowercase().starts_with("test_") {
             return Err(ConfigError::ForbiddenInProduction {
                 var: "TOSS_SECRET_KEY",
                 value: "test_*",
             });
         }
-        if client.starts_with("test_") {
+        if client.to_ascii_lowercase().starts_with("test_") {
             return Err(ConfigError::ForbiddenInProduction {
                 var: "TOSS_CLIENT_KEY",
                 value: "test_*",
@@ -667,6 +667,22 @@ mod tests {
                 },
             ),
             (
+                "TOSS_SECRET_KEY",
+                Some("TEST_sk_123"),
+                ConfigError::ForbiddenInProduction {
+                    var: "TOSS_SECRET_KEY",
+                    value: "test_*",
+                },
+            ),
+            (
+                "TOSS_CLIENT_KEY",
+                Some("Test_ck_123"),
+                ConfigError::ForbiddenInProduction {
+                    var: "TOSS_CLIENT_KEY",
+                    value: "test_*",
+                },
+            ),
+            (
                 "ENCLAVE_ATTESTATION",
                 Some("local"),
                 ConfigError::ForbiddenInProduction {
@@ -682,6 +698,16 @@ mod tests {
                     var: "PUBLIC_ORIGIN",
                     value: "http://",
                 },
+            ),
+            (
+                "ENCLAVE_ORIGIN",
+                None,
+                ConfigError::Missing("ENCLAVE_ORIGIN"),
+            ),
+            (
+                "ENCLAVE_ORIGIN",
+                Some("   "),
+                ConfigError::Missing("ENCLAVE_ORIGIN"),
             ),
             (
                 "ENCLAVE_ORIGIN",
