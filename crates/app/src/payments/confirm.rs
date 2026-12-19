@@ -311,6 +311,7 @@ async fn pre_check_confirm(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookOutcome {
+    Confirmed { room_id: RoomId },
     Processed,
     Duplicate,
     Ignored,
@@ -425,6 +426,7 @@ pub async fn process_webhook(
     };
 
     let mut refund_after_commit: Option<PaymentId> = None;
+    let mut confirmed_room_id: Option<RoomId> = None;
     match remote.status {
         GatewayPaymentStatus::Done => {
             if expected_deposit_won <= 0 || remote.amount_won != expected_deposit_won {
@@ -481,6 +483,7 @@ pub async fn process_webhook(
                             now,
                         )
                         .await?;
+                        confirmed_room_id = Some(remote.room_id);
                     }
                 } else {
                     let inserted: Option<Uuid> = sqlx::query_scalar(
@@ -580,6 +583,9 @@ pub async fn process_webhook(
 
     if let Some(payment_id) = refund_after_commit {
         let _ = try_cancel_immediately(pool, gateway, payment_id, now).await;
+    }
+    if let Some(room_id) = confirmed_room_id {
+        return Ok(WebhookOutcome::Confirmed { room_id });
     }
     Ok(WebhookOutcome::Processed)
 }

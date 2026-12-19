@@ -96,9 +96,10 @@ pub fn router_with_hardening(
         enclave,
         Arc::clone(&hardening.rate_limiter),
     );
+    let tasks = state.a2a.tasks.clone();
     let mut app = api_router(state, Arc::clone(&hardening.rate_limiter)).merge(web);
     if let Some(pay) = pay_state {
-        app = app.merge(pay::routes(pay));
+        app = app.merge(pay::routes_with_tasks(pay, tasks));
     }
     app.fallback(|| async { room::security_headers(room::missing_response()).await })
         .layer(middleware::from_fn_with_state(Some(origin), origin_guard))

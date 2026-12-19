@@ -1181,8 +1181,12 @@ impl A2aEngine {
             task_record.state = state;
         }
 
+        let consent_url =
+            self.build_consent_url(&parsed.participant_token, parsed.room_key.as_deref());
+
         let mut enclave_handoff_url = None;
         if view.level.is_verified()
+            && view.status != RoomStatus::PendingPayment
             && let Some(ref enclave_client) = self.enclave
         {
             let enclave_side = match task_record.side {
@@ -1195,7 +1199,8 @@ impl A2aEngine {
                     checks: checks.clone(),
                 },
             };
-            let expires_at = (view.created_at + crate::rooms::state::ROOM_TTL).unix_timestamp();
+            let ttl_anchor = view.paid_at.unwrap_or(view.created_at);
+            let expires_at = (ttl_anchor + crate::rooms::state::ROOM_TTL).unix_timestamp();
             let spec = enclave::SessionSpec {
                 room_id: enclave::RoomId::from_bytes(*room_id.as_bytes()),
                 side: enclave_side,
@@ -1207,17 +1212,19 @@ impl A2aEngine {
                 self.public_origin, parsed.participant_token
             );
             if let Ok(opened) = enclave_client.create_web_session(&spec, &return_url).await {
-                enclave_handoff_url = Some(format!(
-                    "{}/s/{}",
-                    self.enclave_origin,
-                    opened.session_id.to_hex()
-                ));
+                let session_hex = opened.session_id.to_hex();
+                enclave_handoff_url = Some(match parsed.room_key.as_ref() {
+                    Some(key_hex) => {
+                        format!("{}/s/{session_hex}#k={key_hex}", self.enclave_origin)
+                    }
+                    None => format!("{}/s/{session_hex}", self.enclave_origin),
+                });
             }
         }
 
-        let handoff_url = enclave_handoff_url.clone().unwrap_or_else(|| {
-            self.build_consent_url(&parsed.participant_token, parsed.room_key.as_deref())
-        });
+        let handoff_url = enclave_handoff_url
+            .clone()
+            .unwrap_or_else(|| consent_url.clone());
 
         let open_edu_affiliated = view
             .match_report
@@ -1233,6 +1240,7 @@ impl A2aEngine {
                 "side": task_record.side.as_str(),
                 "verification_level": view.level.to_string(),
                 "handoff_url": handoff_url,
+                "consent_url": consent_url,
                 "open_edu_affiliated": open_edu_affiliated,
                 "human_action_required": true,
                 "hidden_from_counterparty": [
@@ -1250,6 +1258,7 @@ impl A2aEngine {
             "status": view.status.as_str(),
             "task_state": state,
             "handoff_url": handoff_url,
+            "consent_url": consent_url,
             "enclave_handoff_url": enclave_handoff_url,
             "open_edu_affiliated": open_edu_affiliated,
             "verification_level": view.level.to_string(),
