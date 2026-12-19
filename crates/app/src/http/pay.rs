@@ -14,6 +14,8 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::agent::a2a_schema::TaskState;
+use crate::agent::a2a_tasks::A2aTaskStore;
 use crate::payments::confirm::{
     ConfirmError, ConfirmInput, Confirmed, WebhookError, WebhookOutcome, confirm_payment,
     process_webhook,
@@ -42,7 +44,37 @@ pub struct PayState {
     pub trial_deposit_won: i64,
 }
 
+#[derive(Clone)]
+struct PayRouterState {
+    pay: PayState,
+    tasks: Option<A2aTaskStore>,
+}
+
+impl PayRouterState {
+    async fn notify_payment_confirmed(&self, room_id: Uuid) {
+        if let Some(ref tasks) = self.tasks {
+            let _ = tasks
+                .sync_room_tasks_and_notify(room_id, TaskState::Submitted, Vec::new(), |_| None)
+                .await;
+        }
+    }
+}
+
 pub fn routes(state: PayState) -> Router {
+    build_routes(PayRouterState {
+        pay: state,
+        tasks: None,
+    })
+}
+
+pub fn routes_with_tasks(state: PayState, tasks: A2aTaskStore) -> Router {
+    build_routes(PayRouterState {
+        pay: state,
+        tasks: Some(tasks),
+    })
+}
+
+fn build_routes(state: PayRouterState) -> Router {
     Router::new()
         .route("/r/{token}/checkout", get(checkout_page))
         .route("/r/{token}/checkout/success", get(checkout_success))
@@ -182,7 +214,11 @@ async fn load_checkout_seat(
     Ok(row.map(|r| (token, r)))
 }
 
-async fn checkout_page(State(pay): State<PayState>, Path(raw_token): Path<String>) -> Response {
+async fn checkout_page(
+    State(state): State<PayRouterState>,
+    Path(raw_token): Path<String>,
+) -> Response {
+    let pay = &state.pay;
     let found = match load_checkout_seat(&pay.pool, &raw_token).await {
         Ok(found) => found,
         Err(err) => {
@@ -231,7 +267,7 @@ async fn checkout_page(State(pay): State<PayState>, Path(raw_token): Path<String
         RoomStatus::PendingPayment => {
             if pay.trial_deposit_won <= 0 {
                 return render_checkout_form(
-                    &pay,
+                    pay,
                     &tok_hex,
                     row.room_id,
                     status,
@@ -241,7 +277,7 @@ async fn checkout_page(State(pay): State<PayState>, Path(raw_token): Path<String
                 );
             }
             render_checkout_form(
-                &pay,
+                pay,
                 &tok_hex,
                 row.room_id,
                 status,
@@ -258,7 +294,7 @@ async fn checkout_page(State(pay): State<PayState>, Path(raw_token): Path<String
         | RoomStatus::Negotiating
         | RoomStatus::AwaitingHumanConsent
         | RoomStatus::Connected => render_checkout_form(
-            &pay,
+            pay,
             &tok_hex,
             row.room_id,
             status,
@@ -323,10 +359,11 @@ struct CheckoutSuccessQuery {
 }
 
 async fn checkout_success(
-    State(pay): State<PayState>,
+    State(state): State<PayRouterState>,
     Path(raw_token): Path<String>,
     query: Result<Query<CheckoutSuccessQuery>, QueryRejection>,
 ) -> Response {
+    let pay = &state.pay;
     let found = match load_checkout_seat(&pay.pool, &raw_token).await {
         Ok(found) => found,
         Err(err) => {
@@ -347,7 +384,7 @@ async fn checkout_success(
         .unwrap_or(RoomStatus::PendingPayment);
     let Ok(Query(params)) = query else {
         return render_checkout_form(
-            &pay,
+            pay,
             &tok_hex,
             row.room_id,
             room_status,
@@ -358,7 +395,7 @@ async fn checkout_success(
     };
     let Ok(order_uuid) = Uuid::parse_str(params.order_id.trim()) else {
         return render_checkout_form(
-            &pay,
+            pay,
             &tok_hex,
             row.room_id,
             room_status,
@@ -369,7 +406,7 @@ async fn checkout_success(
     };
     if order_uuid != row.room_id {
         return render_checkout_form(
-            &pay,
+            pay,
             &tok_hex,
             row.room_id,
             room_status,
@@ -389,10 +426,17 @@ async fn checkout_success(
         },
     )
     .await;
-    confirm_form_response(&pay, row.room_id, Some(&tok_hex), result).await
+    if matches!(result, Ok(Confirmed::Paid { .. })) {
+        state.notify_payment_confirmed(row.room_id).await;
+    }
+    confirm_form_response(pay, row.room_id, Some(&tok_hex), result).await
 }
 
-async fn checkout_fail(State(pay): State<PayState>, Path(raw_token): Path<String>) -> Response {
+async fn checkout_fail(
+    State(state): State<PayRouterState>,
+    Path(raw_token): Path<String>,
+) -> Response {
+    let pay = &state.pay;
     let found = match load_checkout_seat(&pay.pool, &raw_token).await {
         Ok(found) => found,
         Err(err) => {
@@ -411,7 +455,7 @@ async fn checkout_fail(State(pay): State<PayState>, Path(raw_token): Path<String
         return Redirect::to(&format!("/r/{tok_hex}/checkout")).into_response();
     }
     render_checkout_form(
-        &pay,
+        pay,
         &tok_hex,
         row.room_id,
         RoomStatus::PendingPayment,
@@ -462,7 +506,8 @@ fn is_form_request(headers: &HeaderMap) -> bool {
         })
 }
 
-async fn confirm(State(pay): State<PayState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn confirm(State(state): State<PayRouterState>, headers: HeaderMap, body: Bytes) -> Response {
+    let pay = &state.pay;
     let is_form = is_form_request(&headers);
     let parsed: Result<ConfirmBody, ()> = if is_form {
         parse_confirm_form(&body)
@@ -484,9 +529,12 @@ async fn confirm(State(pay): State<PayState>, headers: HeaderMap, body: Bytes) -
         },
     )
     .await;
+    if matches!(result, Ok(Confirmed::Paid { .. })) {
+        state.notify_payment_confirmed(req.room_id).await;
+    }
 
     if is_form {
-        return confirm_form_response(&pay, req.room_id, req.token.as_deref(), result).await;
+        return confirm_form_response(pay, req.room_id, req.token.as_deref(), result).await;
     }
 
     match result {
@@ -606,7 +654,8 @@ async fn confirm_form_response(
     }
 }
 
-async fn webhook(State(pay): State<PayState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn webhook(State(state): State<PayRouterState>, headers: HeaderMap, body: Bytes) -> Response {
+    let pay = &state.pay;
     let signature = headers
         .get(WEBHOOK_SIGNATURE_HEADER)
         .or_else(|| headers.get(LEGACY_WEBHOOK_SIGNATURE_HEADER))
@@ -620,6 +669,10 @@ async fn webhook(State(pay): State<PayState>, headers: HeaderMap, body: Bytes) -
     )
     .await
     {
+        Ok(WebhookOutcome::Confirmed { room_id }) => {
+            state.notify_payment_confirmed(room_id.0).await;
+            Json(json!({ "status": "ok" })).into_response()
+        }
         Ok(WebhookOutcome::Processed) => Json(json!({ "status": "ok" })).into_response(),
         Ok(WebhookOutcome::Duplicate) => Json(json!({ "status": "duplicate" })).into_response(),
         Ok(WebhookOutcome::Ignored) => Json(json!({ "status": "ignored" })).into_response(),

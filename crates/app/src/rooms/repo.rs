@@ -644,6 +644,14 @@ impl RoomStore {
                 .bind(&ids)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM room_sealed_party_handoffs WHERE room_id = ANY($1)")
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM room_sealed_match_handoffs WHERE room_id = ANY($1)")
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "UPDATE room_parties
                  SET private_advice = NULL
@@ -733,6 +741,14 @@ impl RoomStore {
             .bind(&due)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("DELETE FROM room_sealed_party_handoffs WHERE room_id = ANY($1)")
+                .bind(&due)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM room_sealed_match_handoffs WHERE room_id = ANY($1)")
+                .bind(&due)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             total += batch_len as u64;
             if (batch_len as i64) < SWEEP_BATCH_SIZE {
@@ -770,6 +786,52 @@ impl RoomStore {
             .bind(&due)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("DELETE FROM room_sealed_party_handoffs WHERE room_id = ANY($1)")
+                .bind(&due)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM room_sealed_match_handoffs WHERE room_id = ANY($1)")
+                .bind(&due)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            total += batch_len as u64;
+            if (batch_len as i64) < SWEEP_BATCH_SIZE {
+                break;
+            }
+        }
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let due: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT r.id
+                 FROM (
+                     SELECT room_id FROM room_sealed_match_handoffs
+                     UNION
+                     SELECT room_id FROM room_sealed_party_handoffs
+                 ) h
+                 JOIN match_rooms r ON r.id = h.room_id
+                 WHERE r.status = 'CONNECTED'
+                   AND coalesce(r.connected_at, r.updated_at) <= $1
+                 ORDER BY r.id
+                 LIMIT $2
+                 FOR UPDATE OF r SKIP LOCKED",
+            )
+            .bind(cutoff)
+            .bind(SWEEP_BATCH_SIZE)
+            .fetch_all(&mut *tx)
+            .await?;
+            if due.is_empty() {
+                break;
+            }
+            let batch_len = due.len();
+            sqlx::query("DELETE FROM room_sealed_party_handoffs WHERE room_id = ANY($1)")
+                .bind(&due)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM room_sealed_match_handoffs WHERE room_id = ANY($1)")
+                .bind(&due)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             total += batch_len as u64;
             if (batch_len as i64) < SWEEP_BATCH_SIZE {
@@ -1044,6 +1106,14 @@ pub(crate) async fn expire_active_locked_room_in(
         .bind(room_id.0)
         .execute(&mut **tx)
         .await?;
+    sqlx::query("DELETE FROM room_sealed_party_handoffs WHERE room_id = $1")
+        .bind(room_id.0)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM room_sealed_match_handoffs WHERE room_id = $1")
+        .bind(room_id.0)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(
         "UPDATE room_parties
          SET private_advice = NULL
@@ -1297,6 +1367,16 @@ async fn apply_effects_and_update_in(
                     .bind(room_id.0)
                     .execute(&mut **tx)
                     .await?;
+                if matches!(to, RoomStatus::Declined | RoomStatus::Expired) {
+                    sqlx::query("DELETE FROM room_sealed_party_handoffs WHERE room_id = $1")
+                        .bind(room_id.0)
+                        .execute(&mut **tx)
+                        .await?;
+                    sqlx::query("DELETE FROM room_sealed_match_handoffs WHERE room_id = $1")
+                        .bind(room_id.0)
+                        .execute(&mut **tx)
+                        .await?;
+                }
             }
             Effect::ClearNotices => {
                 sqlx::query(

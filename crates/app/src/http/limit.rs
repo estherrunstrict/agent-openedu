@@ -639,7 +639,7 @@ pub async fn agent_rate_limit_middleware(
             }
             AgentAction::RequestHumanConsent { room_id, task_id }
                 if guard.enclave_configured
-                    && is_verified_room(&guard.pool, room_id, task_id).await =>
+                    && needs_enclave_consent_session(&guard.pool, room_id, task_id).await =>
             {
                 match guard.limiter.acquire_enclave_session(ip) {
                     Ok(permit) => {
@@ -739,12 +739,16 @@ fn classify_agent_request(route: &str, body: &[u8]) -> AgentAction {
     }
 }
 
-async fn is_verified_room(pool: &PgPool, room_id: Option<Uuid>, task_id: Option<Uuid>) -> bool {
+async fn needs_enclave_consent_session(
+    pool: &PgPool,
+    room_id: Option<Uuid>,
+    task_id: Option<Uuid>,
+) -> bool {
     if room_id.is_none() && task_id.is_none() {
         return false;
     }
     sqlx::query_scalar::<_, bool>(
-        "SELECT base_level = 'VERIFIED'
+        "SELECT base_level = 'VERIFIED' AND status <> 'PENDING_PAYMENT'
          FROM match_rooms
          WHERE id = CASE
              WHEN $2::uuid IS NOT NULL THEN (SELECT room_id FROM a2a_tasks WHERE id = $2)

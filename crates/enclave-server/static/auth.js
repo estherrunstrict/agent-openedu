@@ -2,10 +2,55 @@
   "use strict";
 
   const DEFAULT_SLOT_MASK = [1835008, 1835008, 0];
+  const HEX64 = /^[0-9a-f]{64}$/;
   const page = () => document.body.dataset.page;
   const sessionId = () => document.body.dataset.session;
   const side = () => document.body.dataset.side || "seeker";
   const one = (sel, root = document) => root.querySelector(sel);
+
+  function ekStorageKey() {
+    const sid = sessionId();
+    return sid ? "oe:ek:" + sid.slice(0, 16) : null;
+  }
+
+  function extractKeyFromHash(rawHash) {
+    const cleaned = (rawHash || "").replace(/^#/, "");
+    if (HEX64.test(cleaned)) return cleaned;
+    const match = /(?:^|&)k=([0-9a-f]{64})(?:&|$)/.exec(cleaned);
+    return match ? match[1] : null;
+  }
+
+  function captureHashKey() {
+    const fromHash = extractKeyFromHash(window.location.hash);
+    if (fromHash) {
+      const sk = ekStorageKey();
+      if (sk) {
+        try {
+          window.sessionStorage.setItem(sk, fromHash);
+        } catch {
+        }
+      }
+    }
+    if (window.location.hash) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  }
+
+  function takeSavedKey() {
+    let saved = extractKeyFromHash(window.location.hash);
+    const sk = ekStorageKey();
+    if (sk) {
+      try {
+        const stored = window.sessionStorage.getItem(sk);
+        window.sessionStorage.removeItem(sk);
+        if (!saved && stored && HEX64.test(stored)) {
+          saved = stored;
+        }
+      } catch {
+      }
+    }
+    return saved;
+  }
 
   function setError(form, name, message) {
     const box = one('[data-field="' + name + '"]', form);
@@ -27,7 +72,11 @@
 
   function returnWithError(returnUrl, reason) {
     if (returnUrl) {
-      window.location.replace(returnUrl + "?e=" + encodeURIComponent(reason || "provider_error"));
+      const savedKey = takeSavedKey();
+      const frag = savedKey ? "#k=" + savedKey : "";
+      window.location.replace(
+        returnUrl + "?e=" + encodeURIComponent(reason || "provider_error") + frag
+      );
       return true;
     }
     return false;
@@ -261,7 +310,11 @@
         return;
       }
       if (data.return_url && data.party_token) {
-        window.location.replace(data.return_url + "#pt=" + encodeURIComponent(data.party_token));
+        const savedKey = takeSavedKey();
+        const frag = savedKey
+          ? "#k=" + savedKey + "&pt=" + encodeURIComponent(data.party_token)
+          : "#pt=" + encodeURIComponent(data.party_token);
+        window.location.replace(data.return_url + frag);
         return;
       }
       const targetErr = page() === "notice" ? "[data-notice-error]" : "[data-approve-error]";
@@ -343,6 +396,7 @@
   });
 
   function init() {
+    captureHashKey();
     if (page() === "approve") startApprovePoll();
   }
 

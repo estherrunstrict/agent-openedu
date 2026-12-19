@@ -16,6 +16,11 @@
     return tok ? "oe:key:" + tok.slice(0, 16) : null;
   }
 
+  function partyTokenStorageKey() {
+    const tok = token();
+    return tok ? "oe:pt:" + tok.slice(0, 16) : null;
+  }
+
   function extractKeyFromHash(rawHash) {
     const cleaned = (rawHash || "").replace(/^#/, "");
     if (HEX64.test(cleaned)) return cleaned;
@@ -56,6 +61,35 @@
 
   function clearSavedKey() {
     const sk = storageKey();
+    if (!sk) return;
+    try {
+      sessionStorage.removeItem(sk);
+    } catch {
+    }
+  }
+
+  function readSavedPartyToken() {
+    const sk = partyTokenStorageKey();
+    if (!sk) return null;
+    try {
+      const val = sessionStorage.getItem(sk);
+      return val && val.length > 0 ? val : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function savePartyToken(partyToken) {
+    const sk = partyTokenStorageKey();
+    if (!sk || !partyToken) return;
+    try {
+      sessionStorage.setItem(sk, partyToken);
+    } catch {
+    }
+  }
+
+  function clearSavedPartyToken() {
+    const sk = partyTokenStorageKey();
     if (!sk) return;
     try {
       sessionStorage.removeItem(sk);
@@ -125,7 +159,11 @@
         contact_channel: contactChannel || null,
       });
       if (res.ok && data.redirect_url) {
-        location.assign(data.redirect_url);
+        const dest =
+          data.status === "ENCLAVE_REDIRECT" && !data.redirect_url.includes("#")
+            ? data.redirect_url + "#k=" + key
+            : data.redirect_url;
+        location.assign(dest);
         return;
       }
       const msg = data.error === "invalid_room_key"
@@ -148,6 +186,7 @@
     try {
       const { res, data } = await postJson("/r/" + token() + "/decline", {});
       clearSavedKey();
+      clearSavedPartyToken();
       if (res.ok && data.redirect_url) {
         location.assign(data.redirect_url);
         return;
@@ -200,7 +239,11 @@
         room_key: key,
       });
       if (res.ok && data.redirect_url) {
-        location.assign(data.redirect_url);
+        const dest =
+          data.status === "ENCLAVE_REDIRECT" && !data.redirect_url.includes("#")
+            ? data.redirect_url + "#k=" + key
+            : data.redirect_url;
+        location.assign(dest);
         return;
       }
       setError("[data-action-error]", "[data-action-error-text]", "재인증을 시작하지 못했어요. 잠시 후 다시 시도해 주세요.");
@@ -235,33 +278,42 @@
   }
 
   async function handleReturnPage() {
-    if (document.body.dataset.returnError === "true") return;
+    if (document.body.dataset.returnError === "true") {
+      activeRoomKey();
+      if (location.hash) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+      return;
+    }
     const loading = one("[data-return-loading]");
     const noKey = one("[data-return-no-key]");
     const errBox = one("[data-return-error]");
     const errBody = one("[data-return-error-body]");
 
     const partyToken = extractPartyTokenFromHash(location.hash);
-    const savedKey = readSavedKey();
-    history.replaceState(null, "", location.pathname);
+    const savedKey = activeRoomKey();
+    history.replaceState(null, "", location.pathname + location.search);
 
     if (!savedKey) {
+      if (partyToken) savePartyToken(partyToken);
       if (loading) loading.hidden = true;
       if (noKey) noKey.hidden = false;
       return;
     }
 
-    if (!partyToken) {
+    const effectivePartyToken = partyToken || readSavedPartyToken();
+    if (!effectivePartyToken) {
       if (loading) loading.hidden = true;
       if (errBody) errBody.textContent = "검증 토큰이 전달되지 않았어요. 동의 화면에서 다시 진행해 주세요.";
       if (errBox) errBox.hidden = false;
       return;
     }
 
+    clearSavedPartyToken();
     try {
       const { res, data } = await postJson("/r/" + token() + "/verified-submit", {
         room_key: savedKey,
-        party_token: partyToken,
+        party_token: effectivePartyToken,
       });
       if (res.ok && data.redirect_url) {
         location.replace(data.redirect_url);
@@ -279,6 +331,64 @@
       if (errBody) errBody.textContent = "네트워크 연결이 끊겼어요. 다시 시도해 주세요.";
       if (errBox) errBox.hidden = false;
     }
+  }
+
+  async function recoverSavedPartyToken() {
+    const key = activeRoomKey();
+    const partyToken = readSavedPartyToken();
+    if (!key || !partyToken) return false;
+    clearSavedPartyToken();
+    const buttons = all("[data-action]");
+    for (const b of buttons) b.disabled = true;
+    try {
+      const { res, data } = await postJson("/r/" + token() + "/verified-submit", {
+        room_key: key,
+        party_token: partyToken,
+      });
+      if (res.ok && data.redirect_url) {
+        location.replace(data.redirect_url);
+        return true;
+      }
+      const msg = data.error === "invalid_room_key"
+        ? "방 암호화 키가 일치하지 않아요. AI 에이전트가 보낸 원래 링크를 다시 열어 주세요."
+        : "이전 간편인증 결과를 복구하지 못했어요. 다시 인증을 진행해 주세요.";
+      setError("[data-action-error]", "[data-action-error-text]", msg);
+    } catch {
+      setError("[data-action-error]", "[data-action-error-text]", "네트워크 연결이 끊겼어요. 다시 시도해 주세요.");
+    }
+    for (const b of buttons) b.disabled = false;
+    syncKeyState();
+    return false;
+  }
+
+  async function handleReportPage() {
+    if (document.body.dataset.sealedHandoff === "true") {
+      const key = activeRoomKey();
+      if (location.hash) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+      if (key) {
+        try {
+          const { res, data } = await postJson("/r/" + token() + "/report/unseal", {
+            room_key: key,
+          });
+          if (res.ok && data.ok) {
+            clearSavedKey();
+            clearSavedPartyToken();
+            location.replace(location.pathname);
+            return;
+          }
+        } catch {
+        }
+      }
+      clearSavedPartyToken();
+      return;
+    }
+    if (location.hash) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    clearSavedKey();
+    clearSavedPartyToken();
   }
 
   function startStatusPoll() {
@@ -316,16 +426,41 @@
 
   function init() {
     const cur = page();
-    if (cur === "report" || cur === "expired") {
+    if (cur === "expired") {
+      if (location.hash) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
       clearSavedKey();
+      clearSavedPartyToken();
+      return;
+    }
+    if (cur === "report") {
+      handleReportPage();
       return;
     }
     if (cur === "return") {
       handleReturnPage();
       return;
     }
+    if (cur === "checkout") {
+      const key = activeRoomKey();
+      if (key && extractKeyFromHash(location.hash)) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+      return;
+    }
     if (cur === "consent" || cur === "hold") {
       syncKeyState();
+      if (readSavedPartyToken() && activeRoomKey()) {
+        recoverSavedPartyToken();
+        return;
+      }
+    }
+    if (cur === "waiting") {
+      const key = activeRoomKey();
+      if (key && extractKeyFromHash(location.hash)) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
     }
     if (cur === "waiting" || (cur === "hold" && document.body.dataset.flagged !== "true")) {
       startStatusPoll();

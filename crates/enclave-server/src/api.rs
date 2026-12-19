@@ -1129,13 +1129,14 @@ mod tests {
             false,
         );
         assert_eq!(css.status(), StatusCode::OK);
+        let js_bytes = include_bytes!("../static/auth.js");
         let js = with_security_headers(
-            static_asset(
-                include_bytes!("../static/auth.js"),
-                "text/javascript; charset=utf-8",
-            ),
+            static_asset(js_bytes, "text/javascript; charset=utf-8"),
             false,
         );
         assert_eq!(js.status(), StatusCode::OK);
+        let js_src = std::str::from_utf8(js_bytes).expect("utf-8 auth.js");
+        assert!(js_src.contains("oe:ek:"));
+        assert!(js_src.contains("\"#k=\" + savedKey + \"&pt=\""));
     }
 }

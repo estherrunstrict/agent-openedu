@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use askama::Template;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -14,7 +15,7 @@ use enclave::{
     SessionSpec, Side as EnclaveSide, UnixSeconds, VerificationLevel as EnclaveVerificationLevel,
 };
 use engine::{CheckKind, CurriculumFitBand, FeeBand, FitTier, Modality, PrivateAdvice};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -30,8 +31,9 @@ use crate::http::limit::{RateLimiter, api_limit_response, page_limit_redirect};
 use crate::http::pay::format_won;
 use crate::rooms::repo::expire_room_in;
 use crate::rooms::{
-    EngineCompute, ParticipantToken, ProposalRecord, ROOM_TTL, RoomError, RoomId, RoomKey,
-    RoomStatus, RoomStore, RoomView, Side, SideHold, VerificationLevel, is_expirable, is_overdue,
+    EngineCompute, NONCE_BYTES, ParticipantToken, ProposalRecord, ROOM_TTL, RoomError, RoomId,
+    RoomKey, RoomStatus, RoomStore, RoomView, Sealed, Side, SideHold, VerificationLevel,
+    is_expirable, is_overdue,
 };
 
 const ACTION_BODY_LIMIT: usize = 32 * 1024;
@@ -121,6 +123,12 @@ impl Default for VerifiedRoomEntry {
     }
 }
 
+struct PartyTokenSnapshot {
+    party_token: PartyToken,
+    participant_token: ParticipantToken,
+    disclosed: bool,
+}
+
 #[derive(Default)]
 pub struct VerifiedRoomCache {
     rooms: Mutex<HashMap<Uuid, VerifiedRoomEntry>>,
@@ -168,6 +176,72 @@ impl VerifiedRoomCache {
         let seeker = entry.self_declared_seeker_contact.as_ref()?;
         let tutor = entry.self_declared_tutor_contact.as_ref()?;
         Some((seeker.as_str().to_owned(), tutor.as_str().to_owned()))
+    }
+
+    fn get_self_declared_side_contact(&self, room_id: Uuid, side: Side) -> Option<String> {
+        let map = self.lock();
+        let entry = map.get(&room_id)?;
+        match side {
+            Side::Seeker => entry
+                .self_declared_seeker_contact
+                .as_ref()
+                .map(|s| s.as_str().to_owned()),
+            Side::Tutor => entry
+                .self_declared_tutor_contact
+                .as_ref()
+                .map(|s| s.as_str().to_owned()),
+        }
+    }
+
+    fn restore_party_token(
+        &self,
+        room_id: Uuid,
+        side: Side,
+        party_token: PartyToken,
+        participant_token: ParticipantToken,
+        disclosed: bool,
+    ) {
+        let mut map = self.lock();
+        let entry = Self::entry_mut(&mut map, room_id);
+        match side {
+            Side::Seeker => {
+                entry.seeker_party_token = Some(party_token);
+                entry.seeker_participant_token = Some(participant_token);
+                entry.disclosures.seeker = disclosed;
+            }
+            Side::Tutor => {
+                entry.tutor_party_token = Some(party_token);
+                entry.tutor_participant_token = Some(participant_token);
+                entry.disclosures.tutor = disclosed;
+            }
+        }
+    }
+
+    fn snapshot_party_tokens(
+        &self,
+        room_id: Uuid,
+    ) -> (Option<PartyTokenSnapshot>, Option<PartyTokenSnapshot>) {
+        let map = self.lock();
+        let Some(entry) = map.get(&room_id) else {
+            return (None, None);
+        };
+        let seeker = match (&entry.seeker_party_token, &entry.seeker_participant_token) {
+            (Some(pt), Some(tok)) => Some(PartyTokenSnapshot {
+                party_token: pt.clone(),
+                participant_token: tok.clone(),
+                disclosed: entry.disclosures.seeker,
+            }),
+            _ => None,
+        };
+        let tutor = match (&entry.tutor_party_token, &entry.tutor_participant_token) {
+            (Some(pt), Some(tok)) => Some(PartyTokenSnapshot {
+                party_token: pt.clone(),
+                participant_token: tok.clone(),
+                disclosed: entry.disclosures.tutor,
+            }),
+            _ => None,
+        };
+        (seeker, tutor)
     }
 
     fn record_party_token(
@@ -340,7 +414,14 @@ pub fn routes(state: RoomWebState) -> Router {
             post(reverify_start).layer(DefaultBodyLimit::max(ACTION_BODY_LIMIT)),
         )
         .route("/r/{token}/report", get(report_page))
-        .route("/r/{token}/report/refresh", post(report_refresh))
+        .route(
+            "/r/{token}/report/unseal",
+            post(report_unseal).layer(DefaultBodyLimit::max(ACTION_BODY_LIMIT)),
+        )
+        .route(
+            "/r/{token}/report/refresh",
+            post(report_refresh).layer(DefaultBodyLimit::max(ACTION_BODY_LIMIT)),
+        )
         .route("/api/r/{token}/status", get(room_status_api))
         .with_state(state)
 }
@@ -406,6 +487,7 @@ struct Seat {
     key_check: Vec<u8>,
     view: RoomView,
     payment_status: Option<String>,
+    has_sealed_party_handoff: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -414,6 +496,38 @@ struct SeatLookupRow {
     side: String,
     key_check: Vec<u8>,
     payment_status: Option<String>,
+    has_sealed_party_handoff: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SealedPartyHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contact_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    party_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    participant_token: Option<String>,
+    #[serde(default)]
+    disclosed: bool,
+    #[serde(default)]
+    flagged: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SealedMatchHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seeker_contact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tutor_contact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    match_token: Option<MatchToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    match_payload: Option<MatchPayload>,
+}
+
+enum UnsealLoadError {
+    WrongKey,
+    Db(sqlx::Error),
 }
 
 impl RoomWebState {
@@ -426,7 +540,11 @@ impl RoomWebState {
                     (SELECT p.status FROM payments p
                      WHERE p.room_id = r.id
                      ORDER BY p.created_at DESC
-                     LIMIT 1) AS payment_status
+                     LIMIT 1) AS payment_status,
+                    EXISTS (
+                        SELECT 1 FROM room_sealed_party_handoffs ph
+                        WHERE ph.room_id = r.id AND ph.side = rp.side
+                    ) AS has_sealed_party_handoff
              FROM room_parties rp
              JOIN match_rooms r ON r.id = rp.room_id
              WHERE rp.token_hash = $1",
@@ -444,12 +562,14 @@ impl RoomWebState {
         };
         let now = OffsetDateTime::now_utc();
         let ttl_anchor = view.paid_at.unwrap_or(view.created_at);
+        let mut has_sealed_party_handoff = row.has_sealed_party_handoff;
         if is_expirable(view.status) && is_overdue(ttl_anchor, now) {
             if let Ok(mut tx) = self.pool.begin().await
                 && expire_room_in(&mut tx, room_id, now).await.unwrap_or(false)
             {
                 let _ = tx.commit().await;
                 self.verified_cache.clear_room(room_id.0);
+                has_sealed_party_handoff = false;
             }
             if let Some(fresh) = self.store.inspect(room_id).await? {
                 view = fresh;
@@ -463,6 +583,7 @@ impl RoomWebState {
             key_check: row.key_check,
             view,
             payment_status: row.payment_status,
+            has_sealed_party_handoff,
         }))
     }
 
@@ -481,9 +602,135 @@ impl RoomWebState {
 
     fn has_side_submitted(&self, seat: &Seat) -> bool {
         seat.view.consented_by.contains(&seat.side)
+            || seat.has_sealed_party_handoff
             || self
                 .verified_cache
                 .has_party_token(seat.room_id.0, seat.side)
+    }
+
+    async fn save_sealed_party_handoff(
+        &self,
+        room_id: RoomId,
+        side: Side,
+        key: &RoomKey,
+        handoff: &SealedPartyHandoff,
+    ) -> Result<(), sqlx::Error> {
+        let plain = Zeroizing::new(
+            serde_json::to_vec(handoff).expect("SealedPartyHandoff serializes cleanly"),
+        );
+        let sealed = key.cipher().seal(&party_handoff_aad(room_id, side), &plain);
+        sqlx::query(
+            "INSERT INTO room_sealed_party_handoffs (room_id, side, nonce, ciphertext, updated_at)
+             VALUES ($1, $2, $3, $4, now())
+             ON CONFLICT (room_id, side)
+             DO UPDATE SET nonce = EXCLUDED.nonce,
+                           ciphertext = EXCLUDED.ciphertext,
+                           updated_at = now()",
+        )
+        .bind(room_id.0)
+        .bind(side.as_str())
+        .bind(&sealed.nonce[..])
+        .bind(&sealed.ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn load_sealed_party_handoff(
+        &self,
+        room_id: RoomId,
+        side: Side,
+        key: &RoomKey,
+    ) -> Result<Option<SealedPartyHandoff>, UnsealLoadError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT nonce, ciphertext FROM room_sealed_party_handoffs WHERE room_id = $1 AND side = $2",
+        )
+        .bind(room_id.0)
+        .bind(side.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(UnsealLoadError::Db)?;
+        let Some((nonce, ciphertext)) = row else {
+            return Ok(None);
+        };
+        let nonce: [u8; NONCE_BYTES] = nonce.try_into().map_err(|_| UnsealLoadError::WrongKey)?;
+        let plain = key
+            .cipher()
+            .open(
+                &party_handoff_aad(room_id, side),
+                &Sealed { nonce, ciphertext },
+            )
+            .map_err(|_| UnsealLoadError::WrongKey)?;
+        let parsed = serde_json::from_slice(&plain).map_err(|_| UnsealLoadError::WrongKey)?;
+        Ok(Some(parsed))
+    }
+
+    async fn delete_sealed_party_handoffs(&self, room_id: RoomId) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM room_sealed_party_handoffs WHERE room_id = $1")
+            .bind(room_id.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn save_sealed_match_handoff(
+        &self,
+        room_id: RoomId,
+        key: &RoomKey,
+        handoff: &SealedMatchHandoff,
+    ) -> Result<(), sqlx::Error> {
+        let plain = Zeroizing::new(
+            serde_json::to_vec(handoff).expect("SealedMatchHandoff serializes cleanly"),
+        );
+        let sealed = key.cipher().seal(&match_handoff_aad(room_id), &plain);
+        sqlx::query(
+            "INSERT INTO room_sealed_match_handoffs (room_id, nonce, ciphertext, updated_at)
+             VALUES ($1, $2, $3, now())
+             ON CONFLICT (room_id)
+             DO UPDATE SET nonce = EXCLUDED.nonce,
+                           ciphertext = EXCLUDED.ciphertext,
+                           updated_at = now()",
+        )
+        .bind(room_id.0)
+        .bind(&sealed.nonce[..])
+        .bind(&sealed.ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn load_sealed_match_handoff(
+        &self,
+        room_id: RoomId,
+        key: &RoomKey,
+    ) -> Result<Option<SealedMatchHandoff>, UnsealLoadError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT nonce, ciphertext FROM room_sealed_match_handoffs WHERE room_id = $1",
+        )
+        .bind(room_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(UnsealLoadError::Db)?;
+        let Some((nonce, ciphertext)) = row else {
+            return Ok(None);
+        };
+        let nonce: [u8; NONCE_BYTES] = nonce.try_into().map_err(|_| UnsealLoadError::WrongKey)?;
+        let plain = key
+            .cipher()
+            .open(&match_handoff_aad(room_id), &Sealed { nonce, ciphertext })
+            .map_err(|_| UnsealLoadError::WrongKey)?;
+        let parsed = serde_json::from_slice(&plain).map_err(|_| UnsealLoadError::WrongKey)?;
+        Ok(Some(parsed))
+    }
+
+    async fn has_sealed_match_handoff(&self, room_id: RoomId) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM room_sealed_match_handoffs WHERE room_id = $1)",
+        )
+        .bind(room_id.0)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(false)
     }
 
     async fn sync_tasks(&self, room_id: Uuid, state: TaskState) {
@@ -545,6 +792,7 @@ impl RoomWebState {
     async fn finalize_verified_combine(
         &self,
         seat: &Seat,
+        room_key: &RoomKey,
         token_a: PartyToken,
         token_b: PartyToken,
         disclosures: EnclaveDisclosures,
@@ -562,8 +810,42 @@ impl RoomWebState {
             .map_err(|_| (StatusCode::BAD_GATEWAY, "enclave_combine_failed"))?;
 
         if out.held {
-            let flagged = out.flagged.iter().map(|s| map_side(*s)).collect();
-            let disclosed = out.disclosed.iter().map(|s| map_side(*s)).collect();
+            let flagged: BTreeSet<Side> = out.flagged.iter().map(|s| map_side(*s)).collect();
+            let disclosed: BTreeSet<Side> = out.disclosed.iter().map(|s| map_side(*s)).collect();
+            let (seeker_snap, tutor_snap) =
+                self.verified_cache.snapshot_party_tokens(seat.room_id.0);
+            if let Some(snap) = seeker_snap {
+                let _ = self
+                    .save_sealed_party_handoff(
+                        seat.room_id,
+                        Side::Seeker,
+                        room_key,
+                        &SealedPartyHandoff {
+                            party_token: Some(snap.party_token.as_str().to_owned()),
+                            participant_token: Some(snap.participant_token.to_hex()),
+                            disclosed: snap.disclosed,
+                            flagged: flagged.contains(&Side::Seeker),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            if let Some(snap) = tutor_snap {
+                let _ = self
+                    .save_sealed_party_handoff(
+                        seat.room_id,
+                        Side::Tutor,
+                        room_key,
+                        &SealedPartyHandoff {
+                            party_token: Some(snap.party_token.as_str().to_owned()),
+                            participant_token: Some(snap.participant_token.to_hex()),
+                            disclosed: snap.disclosed,
+                            flagged: flagged.contains(&Side::Tutor),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
             self.verified_cache.set_hold(
                 seat.room_id.0,
                 VerifiedHold {
@@ -582,6 +864,16 @@ impl RoomWebState {
             return Err((StatusCode::BAD_GATEWAY, "enclave_combine_failed"));
         };
 
+        let (seeker_contact, tutor_contact) = match &payload.outcome {
+            MatchTokenOutcome::Connected {
+                contact_release, ..
+            } => (
+                Some(contact_release.seeker_contact.clone()),
+                Some(contact_release.tutor_contact.clone()),
+            ),
+            MatchTokenOutcome::Held => (None, None),
+        };
+
         let (seeker_tok, tutor_tok) = self.verified_cache.take_participant_tokens(seat.room_id.0);
         if let Some(tok) = seeker_tok {
             let _ = self.store.consent(seat.room_id, Side::Seeker, &tok).await;
@@ -593,6 +885,20 @@ impl RoomWebState {
             .store
             .consent(seat.room_id, seat.side, &seat.token)
             .await;
+
+        self.save_sealed_match_handoff(
+            seat.room_id,
+            room_key,
+            &SealedMatchHandoff {
+                seeker_contact,
+                tutor_contact,
+                match_token: Some(match_token.clone()),
+                match_payload: Some(payload.clone()),
+            },
+        )
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+        let _ = self.delete_sealed_party_handoffs(seat.room_id).await;
 
         self.verified_cache
             .store_connected_match(seat.room_id.0, match_token, payload);
@@ -659,6 +965,7 @@ struct ReportPage {
     is_verified: bool,
     open_edu_affiliated: bool,
     has_mutual_contact: bool,
+    has_sealed_handoff: bool,
     seeker_contact: String,
     tutor_contact: String,
     trial_slot_display: String,
@@ -873,9 +1180,9 @@ async fn consent_submit(
     if seat.view.status != RoomStatus::AwaitingHumanConsent {
         return api_error(StatusCode::CONFLICT, "invalid_state");
     }
-    if RoomWebState::verify_room_key(&seat, &body.room_key).is_err() {
+    let Ok(room_key) = RoomWebState::verify_room_key(&seat, &body.room_key) else {
         return api_error(StatusCode::BAD_REQUEST, "invalid_room_key");
-    }
+    };
 
     if seat.view.level.is_verified() {
         return match state
@@ -891,17 +1198,32 @@ async fn consent_submit(
         };
     }
 
-    if let Some(raw_contact) = body.contact_channel {
+    let cleaned_contact = body.contact_channel.as_deref().and_then(|raw_contact| {
         let trimmed = raw_contact.trim();
-        if !trimmed.is_empty()
+        (!trimmed.is_empty()
             && trimmed.len() <= MAX_CONTACT_CHANNEL_LEN
-            && !trimmed.bytes().any(|b| b.is_ascii_control())
-        {
-            state.verified_cache.set_self_declared_contact(
-                seat.room_id.0,
+            && !trimmed.bytes().any(|b| b.is_ascii_control()))
+        .then(|| trimmed.to_owned())
+    });
+
+    if let Some(ref contact) = cleaned_contact {
+        state
+            .verified_cache
+            .set_self_declared_contact(seat.room_id.0, seat.side, contact.clone());
+        if let Err(err) = state
+            .save_sealed_party_handoff(
+                seat.room_id,
                 seat.side,
-                trimmed.to_owned(),
-            );
+                &room_key,
+                &SealedPartyHandoff {
+                    contact_channel: Some(contact.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            tracing::error!(error = %err, "failed to seal self-declared party contact");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         }
     }
 
@@ -912,6 +1234,58 @@ async fn consent_submit(
     {
         Ok(outcome) => {
             if outcome.to == RoomStatus::Connected {
+                let mut seeker_contact = state
+                    .verified_cache
+                    .get_self_declared_side_contact(seat.room_id.0, Side::Seeker);
+                let mut tutor_contact = state
+                    .verified_cache
+                    .get_self_declared_side_contact(seat.room_id.0, Side::Tutor);
+                if seeker_contact.is_none()
+                    && let Ok(Some(h)) = state
+                        .load_sealed_party_handoff(seat.room_id, Side::Seeker, &room_key)
+                        .await
+                {
+                    seeker_contact = h.contact_channel;
+                    if let Some(ref c) = seeker_contact {
+                        state.verified_cache.set_self_declared_contact(
+                            seat.room_id.0,
+                            Side::Seeker,
+                            c.clone(),
+                        );
+                    }
+                }
+                if tutor_contact.is_none()
+                    && let Ok(Some(h)) = state
+                        .load_sealed_party_handoff(seat.room_id, Side::Tutor, &room_key)
+                        .await
+                {
+                    tutor_contact = h.contact_channel;
+                    if let Some(ref c) = tutor_contact {
+                        state.verified_cache.set_self_declared_contact(
+                            seat.room_id.0,
+                            Side::Tutor,
+                            c.clone(),
+                        );
+                    }
+                }
+                if seeker_contact.is_some()
+                    && tutor_contact.is_some()
+                    && let Err(err) = state
+                        .save_sealed_match_handoff(
+                            seat.room_id,
+                            &room_key,
+                            &SealedMatchHandoff {
+                                seeker_contact,
+                                tutor_contact,
+                                match_token: None,
+                                match_payload: None,
+                            },
+                        )
+                        .await
+                {
+                    tracing::error!(error = %err, "failed to seal self-declared match handoff");
+                }
+                let _ = state.delete_sealed_party_handoffs(seat.room_id).await;
                 state.sync_tasks(seat.room_id.0, TaskState::Completed).await;
                 Json(json!({
                     "status": "CONNECTED",
@@ -1069,9 +1443,9 @@ async fn verified_submit(
     if !seat.view.level.is_verified() {
         return api_error(StatusCode::BAD_REQUEST, "level_mismatch");
     }
-    if RoomWebState::verify_room_key(&seat, &body.room_key).is_err() {
+    let Ok(room_key) = RoomWebState::verify_room_key(&seat, &body.room_key) else {
         return api_error(StatusCode::BAD_REQUEST, "invalid_room_key");
-    }
+    };
     let Some(enclave) = state.enclave.as_ref() else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "enclave_unavailable");
     };
@@ -1099,6 +1473,27 @@ async fn verified_submit(
         return api_error(StatusCode::BAD_REQUEST, "token_binding_mismatch");
     }
 
+    let other_side = seat.side.other();
+    if !state
+        .verified_cache
+        .has_party_token(seat.room_id.0, other_side)
+        && let Ok(Some(other_handoff)) = state
+            .load_sealed_party_handoff(seat.room_id, other_side, &room_key)
+            .await
+        && let (Some(other_pt_raw), Some(other_part_raw)) =
+            (other_handoff.party_token, other_handoff.participant_token)
+        && let Some(other_part_tok) = ParticipantToken::parse(&other_part_raw)
+    {
+        state.verified_cache.restore_party_token(
+            seat.room_id.0,
+            other_side,
+            PartyToken::from_wire(other_pt_raw),
+            other_part_tok,
+            other_handoff.disclosed,
+        );
+    }
+
+    let party_token_wire = party_token.as_str().to_owned();
     let both = state.verified_cache.record_party_token(
         seat.room_id.0,
         seat.side,
@@ -1107,14 +1502,32 @@ async fn verified_submit(
     );
 
     match both {
-        None => Json(json!({
-            "status": "WAITING",
-            "redirect_url": format!("/r/{}/waiting", seat.token_hex),
-        }))
-        .into_response(),
+        None => {
+            if let Err(err) = state
+                .save_sealed_party_handoff(
+                    seat.room_id,
+                    seat.side,
+                    &room_key,
+                    &SealedPartyHandoff {
+                        party_token: Some(party_token_wire),
+                        participant_token: Some(seat.token_hex.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                tracing::error!(error = %err, "failed to seal verified party handoff");
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+            }
+            Json(json!({
+                "status": "WAITING",
+                "redirect_url": format!("/r/{}/waiting", seat.token_hex),
+            }))
+            .into_response()
+        }
         Some((token_a, token_b, disclosures)) => {
             match state
-                .finalize_verified_combine(&seat, token_a, token_b, disclosures)
+                .finalize_verified_combine(&seat, &room_key, token_a, token_b, disclosures)
                 .await
             {
                 Ok((status, redirect_url)) => Json(json!({
@@ -1268,15 +1681,72 @@ async fn disclose_submit(
         return api_error(StatusCode::BAD_REQUEST, "invalid_room_key");
     };
 
-    if let Some((token_a, token_b, disclosures)) = state
+    let mut prepared = state
         .verified_cache
-        .prepare_disclose(seat.room_id.0, seat.side)
+        .prepare_disclose(seat.room_id.0, seat.side);
+    if prepared.is_none()
+        && seat.view.level.is_verified()
+        && seat.view.status == RoomStatus::AwaitingHumanConsent
+        && let (Ok(Some(seeker_h)), Ok(Some(tutor_h))) = (
+            state
+                .load_sealed_party_handoff(seat.room_id, Side::Seeker, &room_key)
+                .await,
+            state
+                .load_sealed_party_handoff(seat.room_id, Side::Tutor, &room_key)
+                .await,
+        )
+        && let (Some(s_pt), Some(s_tok_raw), Some(t_pt), Some(t_tok_raw)) = (
+            seeker_h.party_token,
+            seeker_h.participant_token,
+            tutor_h.party_token,
+            tutor_h.participant_token,
+        )
+        && let (Some(s_tok), Some(t_tok)) = (
+            ParticipantToken::parse(&s_tok_raw),
+            ParticipantToken::parse(&t_tok_raw),
+        )
     {
+        let side_flagged = match seat.side {
+            Side::Seeker => seeker_h.flagged,
+            Side::Tutor => tutor_h.flagged,
+        };
+        if side_flagged {
+            state.verified_cache.restore_party_token(
+                seat.room_id.0,
+                Side::Seeker,
+                PartyToken::from_wire(s_pt.clone()),
+                s_tok,
+                seeker_h.disclosed,
+            );
+            state.verified_cache.restore_party_token(
+                seat.room_id.0,
+                Side::Tutor,
+                PartyToken::from_wire(t_pt.clone()),
+                t_tok,
+                tutor_h.disclosed,
+            );
+            let mut disclosures = EnclaveDisclosures {
+                seeker: seeker_h.disclosed,
+                tutor: tutor_h.disclosed,
+            };
+            match seat.side {
+                Side::Seeker => disclosures.seeker = true,
+                Side::Tutor => disclosures.tutor = true,
+            }
+            prepared = Some((
+                PartyToken::from_wire(s_pt),
+                PartyToken::from_wire(t_pt),
+                disclosures,
+            ));
+        }
+    }
+
+    if let Some((token_a, token_b, disclosures)) = prepared {
         state
             .verified_cache
             .commit_disclosures(seat.room_id.0, disclosures);
         return match state
-            .finalize_verified_combine(&seat, token_a, token_b, disclosures)
+            .finalize_verified_combine(&seat, &room_key, token_a, token_b, disclosures)
             .await
         {
             Ok((status, redirect_url)) => Json(json!({
@@ -1400,7 +1870,7 @@ async fn report_page(State(state): State<RoomWebState>, Path(raw_token): Path<St
             .get_self_declared_contacts(seat.room_id.0);
     }
 
-    let report = report_override.as_ref().or(seat.view.match_report.as_ref());
+    let report = seat.view.match_report.as_ref().or(report_override.as_ref());
     let accepted = accepted_proposal(&seat.view);
     let open_edu_affiliated = report.is_some_and(|r| r.open_edu_affiliated);
     let fee_band_display = accepted
@@ -1414,6 +1884,11 @@ async fn report_page(State(state): State<RoomWebState>, Path(raw_token): Path<St
         Some((s, t)) => (true, s, t),
         None => (false, String::new(), String::new()),
     };
+    let has_sealed_handoff = if !has_match_token && !has_mutual_contact {
+        state.has_sealed_match_handoff(seat.room_id).await
+    } else {
+        false
+    };
 
     render_html(
         ReportPage {
@@ -1421,6 +1896,7 @@ async fn report_page(State(state): State<RoomWebState>, Path(raw_token): Path<St
             is_verified: seat.view.level.is_verified(),
             open_edu_affiliated,
             has_mutual_contact,
+            has_sealed_handoff,
             seeker_contact,
             tutor_contact,
             trial_slot_display,
@@ -1439,9 +1915,129 @@ async fn report_page(State(state): State<RoomWebState>, Path(raw_token): Path<St
     )
 }
 
+async fn report_unseal(
+    State(state): State<RoomWebState>,
+    Path(raw_token): Path<String>,
+    Json(body): Json<KeyOnlyBody>,
+) -> Response {
+    let seat = match state.load_seat(&raw_token).await {
+        Ok(Some(seat)) => seat,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => {
+            tracing::error!(error = %err, "report unseal lookup failed");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    if matches!(seat.view.status, RoomStatus::Expired | RoomStatus::Declined) {
+        return api_error(StatusCode::GONE, "room_closed");
+    }
+    if seat.view.status != RoomStatus::Connected {
+        return api_error(StatusCode::CONFLICT, "not_connected");
+    }
+    let Ok(room_key) = RoomWebState::verify_room_key(&seat, &body.room_key) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_room_key");
+    };
+    let handoff = match state
+        .load_sealed_match_handoff(seat.room_id, &room_key)
+        .await
+    {
+        Ok(Some(handoff)) => handoff,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "no_sealed_handoff"),
+        Err(UnsealLoadError::WrongKey) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_room_key");
+        }
+        Err(UnsealLoadError::Db(err)) => {
+            tracing::error!(error = %err, "report unseal query failed");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+
+    if let Some(match_token) = handoff.match_token {
+        let expected_room = enclave::RoomId::from_bytes(*seat.room_id.0.as_bytes());
+        let (verified_token, payload) = if let Some(ref enclave) = state.enclave {
+            match match_token.verify(enclave.verifying_key(), UnixSeconds::now()) {
+                Ok(payload) => (match_token, payload),
+                Err(enclave::TokenError::Expired) => {
+                    match enclave
+                        .refresh_verified(&match_token, UnixSeconds::now())
+                        .await
+                    {
+                        Ok((refreshed, refreshed_payload)) => {
+                            let (s_contact, t_contact) = match &refreshed_payload.outcome {
+                                MatchTokenOutcome::Connected {
+                                    contact_release, ..
+                                } => (
+                                    Some(contact_release.seeker_contact.clone()),
+                                    Some(contact_release.tutor_contact.clone()),
+                                ),
+                                MatchTokenOutcome::Held => (None, None),
+                            };
+                            let _ = state
+                                .save_sealed_match_handoff(
+                                    seat.room_id,
+                                    &room_key,
+                                    &SealedMatchHandoff {
+                                        seeker_contact: s_contact,
+                                        tutor_contact: t_contact,
+                                        match_token: Some(refreshed.clone()),
+                                        match_payload: Some(refreshed_payload.clone()),
+                                    },
+                                )
+                                .await;
+                            (refreshed, refreshed_payload)
+                        }
+                        Err(_) => {
+                            let Some(saved_payload) = handoff.match_payload else {
+                                return api_error(StatusCode::BAD_GATEWAY, "invalid_match_token");
+                            };
+                            (match_token, saved_payload)
+                        }
+                    }
+                }
+                Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_match_token"),
+            }
+        } else if let Some(payload) = handoff.match_payload {
+            (match_token, payload)
+        } else {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "enclave_unavailable");
+        };
+
+        if payload.room_id != expected_room {
+            return api_error(StatusCode::BAD_REQUEST, "token_binding_mismatch");
+        }
+        state
+            .verified_cache
+            .store_connected_match(seat.room_id.0, verified_token, payload);
+    } else {
+        if let Some(seeker_contact) = handoff.seeker_contact {
+            state.verified_cache.set_self_declared_contact(
+                seat.room_id.0,
+                Side::Seeker,
+                seeker_contact,
+            );
+        }
+        if let Some(tutor_contact) = handoff.tutor_contact {
+            state.verified_cache.set_self_declared_contact(
+                seat.room_id.0,
+                Side::Tutor,
+                tutor_contact,
+            );
+        }
+    }
+
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Default, Deserialize)]
+struct RefreshBody {
+    #[serde(default)]
+    room_key: Option<String>,
+}
+
 async fn report_refresh(
     State(state): State<RoomWebState>,
     Path(raw_token): Path<String>,
+    body: Bytes,
 ) -> Response {
     let seat = match state.load_seat(&raw_token).await {
         Ok(Some(seat)) => seat,
@@ -1454,10 +2050,35 @@ async fn report_refresh(
     if seat.view.status != RoomStatus::Connected {
         return api_error(StatusCode::CONFLICT, "not_connected");
     }
+    let parsed_body: RefreshBody = if body.iter().all(u8::is_ascii_whitespace) {
+        RefreshBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_input"),
+        }
+    };
+    let verified_key = match parsed_body.room_key.as_deref() {
+        Some(raw) => match RoomWebState::verify_room_key(&seat, raw) {
+            Ok(key) => Some(key),
+            Err(()) => return api_error(StatusCode::BAD_REQUEST, "invalid_room_key"),
+        },
+        None => None,
+    };
     let Some(ref enclave) = state.enclave else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "enclave_unavailable");
     };
-    let Some((current_token, _)) = state.verified_cache.get_match_token(seat.room_id.0) else {
+    let mut current_token = state
+        .verified_cache
+        .get_match_token(seat.room_id.0)
+        .map(|(tok, _)| tok);
+    if current_token.is_none()
+        && let Some(ref key) = verified_key
+        && let Ok(Some(handoff)) = state.load_sealed_match_handoff(seat.room_id, key).await
+    {
+        current_token = handoff.match_token;
+    }
+    let Some(current_token) = current_token else {
         return api_error(StatusCode::NOT_FOUND, "no_match_token");
     };
     match enclave
@@ -1466,6 +2087,29 @@ async fn report_refresh(
     {
         Ok((refreshed, payload)) => {
             let display = format_unix_utc(payload.expires_at);
+            if let Some(ref key) = verified_key {
+                let (seeker_contact, tutor_contact) = match &payload.outcome {
+                    MatchTokenOutcome::Connected {
+                        contact_release, ..
+                    } => (
+                        Some(contact_release.seeker_contact.clone()),
+                        Some(contact_release.tutor_contact.clone()),
+                    ),
+                    MatchTokenOutcome::Held => (None, None),
+                };
+                let _ = state
+                    .save_sealed_match_handoff(
+                        seat.room_id,
+                        key,
+                        &SealedMatchHandoff {
+                            seeker_contact,
+                            tutor_contact,
+                            match_token: Some(refreshed.clone()),
+                            match_payload: Some(payload.clone()),
+                        },
+                    )
+                    .await;
+            }
             state
                 .verified_cache
                 .update_match_token(seat.room_id.0, refreshed, payload);
@@ -1525,6 +2169,22 @@ fn api_error(status: StatusCode, code: &'static str) -> Response {
 fn key_check_aad(room_id: RoomId) -> Vec<u8> {
     let mut aad = Vec::with_capacity(27 + 16);
     aad.extend_from_slice(b"agent-openedu:v1:key-check:");
+    aad.extend_from_slice(room_id.0.as_bytes());
+    aad
+}
+
+fn party_handoff_aad(room_id: RoomId, side: Side) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(31 + 16 + 1 + side.as_str().len());
+    aad.extend_from_slice(b"agent-openedu:v1:party-handoff:");
+    aad.extend_from_slice(room_id.0.as_bytes());
+    aad.push(b':');
+    aad.extend_from_slice(side.as_str().as_bytes());
+    aad
+}
+
+fn match_handoff_aad(room_id: RoomId) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(31 + 16);
+    aad.extend_from_slice(b"agent-openedu:v1:match-handoff:");
     aad.extend_from_slice(room_id.0.as_bytes());
     aad
 }
