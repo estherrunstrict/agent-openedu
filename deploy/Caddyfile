@@ -1,0 +1,7 @@
+agent.openedu4u.com {
+    reverse_proxy app:3000
+}
+
+auth.agent.openedu4u.com {
+    reverse_proxy enclave:4000
+}

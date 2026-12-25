@@ -1,0 +1,9 @@
+FROM rust:1.100-slim AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p enclave-server --bin tutor-enclave
+
+FROM debian:bookworm-slim
+COPY --from=builder /src/target/release/tutor-enclave /usr/local/bin/tutor-enclave
+EXPOSE 4000
+CMD ["tutor-enclave", "serve", "--listen", "0.0.0.0:4000"]

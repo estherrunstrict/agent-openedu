@@ -1,0 +1,12 @@
+# Railway deployment configuration for the stateless tutor-enclave service.
+# Runs with zero logging to disk and zero database access.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "deploy/Dockerfile.enclave"
+
+[deploy]
+healthcheckPath = "/v1/health"
+healthcheckTimeout = 10
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

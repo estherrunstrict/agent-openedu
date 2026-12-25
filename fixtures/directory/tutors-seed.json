@@ -1,0 +1,92 @@
+[
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000001",
+    "display_label": "Tutor KR-01 (Business)",
+    "api_key_seed": "seed-kr-01",
+    "card": {
+      "archetype": "type_b_academic",
+      "supported_tracks": ["business_conversation", "presentation", "toeic_speaking"],
+      "supported_ages": ["adult_exec"],
+      "modality": "hybrid",
+      "district_band": "gangnam_seocho",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "slot_density": "flexible",
+      "open_edu_affiliated": true,
+      "verification_badge": "self_declared",
+      "tutor_category": "korean_national",
+      "verification_track": "self_declared"
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000002",
+    "display_label": "Tutor KR-02 (OPIC)",
+    "api_key_seed": "seed-kr-02",
+    "card": {
+      "archetype": "type_a_warm",
+      "supported_tracks": ["opic", "fluency_first", "balanced"],
+      "supported_ages": ["adult_exec"],
+      "modality": "online",
+      "district_band": "any_online",
+      "fee_band": { "min_won": 40000, "max_won": 60000 },
+      "slot_density": "moderate",
+      "open_edu_affiliated": false,
+      "verification_badge": "self_declared",
+      "tutor_category": "korean_national",
+      "verification_track": "self_declared"
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000003",
+    "display_label": "Tutor FR-01 (F-4 Seoul)",
+    "api_key_seed": "seed-fr-01",
+    "card": {
+      "archetype": "type_c_mentoring",
+      "supported_tracks": ["business_conversation", "presentation", "fluency_first"],
+      "supported_ages": ["adult_exec"],
+      "modality": "hybrid",
+      "district_band": "mapo_yongsan",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "slot_density": "flexible",
+      "open_edu_affiliated": true,
+      "verification_badge": "self_declared",
+      "tutor_category": "foreign_resident_korea",
+      "verification_track": "self_declared"
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000004",
+    "display_label": "Tutor OS-01 (Native Online)",
+    "api_key_seed": "seed-os-01",
+    "card": {
+      "archetype": "type_c_mentoring",
+      "supported_tracks": ["business_conversation", "fluency_first", "presentation"],
+      "supported_ages": ["adult_exec"],
+      "modality": "online",
+      "district_band": "any_online",
+      "fee_band": { "min_won": 40000, "max_won": 60000 },
+      "slot_density": "flexible",
+      "open_edu_affiliated": false,
+      "verification_badge": "self_declared",
+      "tutor_category": "overseas_foreign",
+      "verification_track": "self_declared"
+    }
+  },
+  {
+    "tutor_id": "00000000-0000-4000-8000-000000000005",
+    "display_label": "Tutor OS-02 (Exec Presentation Online)",
+    "api_key_seed": "seed-os-02",
+    "card": {
+      "archetype": "type_a_warm",
+      "supported_tracks": ["presentation", "business_conversation", "opic"],
+      "supported_ages": ["adult_exec"],
+      "modality": "online",
+      "district_band": "any_online",
+      "fee_band": { "min_won": 60000, "max_won": 80000 },
+      "slot_density": "moderate",
+      "open_edu_affiliated": true,
+      "verification_badge": "self_declared",
+      "tutor_category": "overseas_foreign",
+      "verification_track": "self_declared"
+    }
+  }
+]

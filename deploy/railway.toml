@@ -1,0 +1,14 @@
+# Railway deployment configuration for agent.openedu4u.com (paired with Supabase Seoul Postgres 17).
+# Set variables in Railway Dashboard (never commit secrets):
+#   AGENT_ENV, DATABASE_URL, PUBLIC_ORIGIN, ENCLAVE_URL, ENCLAVE_ATTESTATION,
+#   PAYMENT_GATEWAY, TRIAL_DEPOSIT_WON, RESULT_RETENTION_DAYS
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "deploy/Dockerfile.app"
+
+[deploy]
+healthcheckPath = "/api/health"
+healthcheckTimeout = 10
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

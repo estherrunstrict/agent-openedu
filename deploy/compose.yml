@@ -1,0 +1,62 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: agent_openedu
+      POSTGRES_USER: openedu
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openedu -d agent_openedu"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  enclave:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.enclave
+    environment:
+      AGENT_ENV: ${AGENT_ENV:-development}
+    expose:
+      - "4000"
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      enclave:
+        condition: service_started
+    environment:
+      AGENT_ENV: ${AGENT_ENV:-development}
+      DATABASE_URL: postgres://openedu:${POSTGRES_PASSWORD}@postgres:5432/agent_openedu
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://agent.openedu4u.com}
+      ENCLAVE_URL: http://enclave:4000
+      ENCLAVE_ATTESTATION: ${ENCLAVE_ATTESTATION:-local}
+      PAYMENT_GATEWAY: ${PAYMENT_GATEWAY:-fake}
+      TRIAL_DEPOSIT_WON: ${TRIAL_DEPOSIT_WON:-0}
+      RESULT_RETENTION_DAYS: ${RESULT_RETENTION_DAYS:-30}
+    expose:
+      - "3000"
+
+  caddy:
+    image: caddy:2
+    depends_on:
+      - app
+      - enclave
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
